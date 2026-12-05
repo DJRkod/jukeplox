@@ -412,3 +412,42 @@ async def _until(pred, rounds=4000):
             return True
         await asyncio.sleep(0.005)
     raise AssertionError("condition never became true")
+
+
+# ── the party sequence that found the deadlock (rig, 2026-12-05) ─────────────
+
+async def test_queue_before_the_speaker_is_back_still_reattaches(monkeypatch, renderer, db):
+    """Fresh launch with the speaker off, then the host switches it on and
+    queues a track BEFORE discovery sees it. The dispatch fails into an
+    outage hold; the coordinator stands down for the hold (R9) — and the
+    hold, copying an empty device id off the never-attached backend, used to
+    arm nothing. Two owners, neither acting, forever. The hold must reconnect
+    the persisted selection when the speaker announces itself."""
+    from tests.test_output_session import _wire_resume, make_track, _start_playing
+    rig = await _build_rig(monkeypatch, renderer)
+    try:
+        # Never attached: a fresh launch whose startup reconnect failed.
+        assert rig.backend._device_id is None
+        await rig.renderer.stop()
+        rig.go_offline()
+        assert rig.watching is True, "the coordinator should be waiting"
+        monkeypatch.setattr(st, "_selected_output_backend", "dlna")
+        monkeypatch.setattr(st, "_selected_output_device", rig.renderer.usn)
+        with contextlib.ExitStack() as stack:
+            qe, router = _wire_resume(stack, rig.backend)
+            stack.enter_context(patch.object(st, "dlna_backend", rig.backend))
+            await _start_playing(qe, make_track("t1"))
+
+            await session.enter_output_hold("dispatch_failed")   # the guest's queue
+            assert rig.watching is False, "R9: the hold owns the device now"
+
+            await rig.renderer.start()                            # speaker is up
+            await rig.announce(rig.device)
+            await asyncio.wait_for(
+                _until(lambda: rig.backend._device_id == rig.renderer.usn),
+                ATTACH_TIMEOUT_S)
+            await asyncio.wait_for(
+                _until(lambda: not hold.output_hold_active()), ATTACH_TIMEOUT_S)
+            router.play.assert_awaited_once()                     # the party starts
+    finally:
+        await _teardown_backend(rig.backend)

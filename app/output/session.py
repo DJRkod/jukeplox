@@ -880,6 +880,12 @@ class OutputSessionSupervisor:
         ot.backend = backend
         ot.backend_type = state._backend_type_of(backend) or ""
         ot.device_id = str(getattr(backend, "_device_id", None) or "")
+        if not ot.device_id:
+            ot.device_id = _selected_device_for(ot.backend_type)
+            if ot.device_id:
+                _log.info("Output session: outage on an unattached %s backend "
+                          "— reconnecting the selected device %r",
+                          ot.backend_type, ot.device_id)
         ot.was_paused = bool(was_paused)
         ot.held_position_ms = max(0, int(position_ms or 0))
         ot.held_gen = state.advance_gen()
@@ -1607,6 +1613,25 @@ async def set_held_volume(level: float) -> None:
         except Exception:
             _log.warning("Output session: held volume persist failed",
                          exc_info=True)
+
+
+def _selected_device_for(backend_type: str) -> str:
+    """The admin's selected device id when it lives on *backend_type*, else "".
+
+    ``begin_outage`` reads the device off the failed backend, and a backend
+    that never attached has none: a fresh launch whose startup reconnect
+    found the speaker off. That outage used to be "unaddressable" — no retry,
+    no arrival watch — while the idle coordinator stands down for any hold
+    (R9), so a guest queuing a track before the speaker finished booting
+    left nobody reconnecting until a human pressed Apply (rig-reproduced
+    2026-12-05). The persisted selection still names the device. Keyed on
+    the backend matching: a selection on another backend is not this
+    backend's device to attach, and Direct's pseudo-device is no remote."""
+    from app import state
+    sel_type, sel_dev = state.selected_output_key()
+    if not backend_type or sel_type != backend_type or sel_type == "direct":
+        return ""
+    return sel_dev or ""
 
 
 def _seed_backend_cache(backend: Any, backend_type: str, device_id: str,

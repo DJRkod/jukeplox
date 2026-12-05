@@ -1085,7 +1085,7 @@ class ChromecastBackend(AttachGeneration):
         self._radio_url = ""
         from app import database
         stored = await database.get_setting(f"vol:chromecast:{device_id}")
-        fallback = float(stored) if stored else 0.5
+        saved_volume = float(stored) if stored else None
 
         # U4: the address comes BACK from the connect, in this coroutine's own
         # scope. Nothing about it is read off the instance after this await.
@@ -1154,9 +1154,34 @@ class ChromecastBackend(AttachGeneration):
 
         try:
             vol = cast.status.volume_level if cast.status else None
-            self._volume = float(vol) if vol is not None else fallback
+            device_volume = float(vol) if vol is not None else None
         except Exception:
-            self._volume = fallback
+            device_volume = None
+        if saved_volume is None:
+            self._volume = device_volume if device_volume is not None else 0.5
+        else:
+            # The host's last level in Jukeplox wins over whatever the
+            # receiver reports at connect. A speaker powered on for the
+            # party reports its BOOT level here, and adopting it over the
+            # saved one is what made the slider read 0 and the first track
+            # silent (live report 2026-12-04). AirPlay and Direct already
+            # push the saved level at start; this makes Cast agree.
+            self._volume = saved_volume
+            _log.info("Chromecast connect %r: device reports volume %s, "
+                      "saved %.2f — restoring saved", device_id,
+                      "n/a" if device_volume is None else f"{device_volume:.2f}",
+                      saved_volume)
+            if device_volume is None or abs(device_volume - saved_volume) > 0.005:
+                # Stamp the echo guard first: the device answers the write
+                # with a status carrying the new level, and _VolumeListener
+                # must read that as our echo, not an external change.
+                self._vol_last_set = time.monotonic()
+                try:
+                    await asyncio.get_running_loop().run_in_executor(
+                        None, cast.set_volume, saved_volume)
+                except Exception:
+                    _log.warning("Chromecast connect %r: restoring the saved "
+                                 "volume failed", device_id, exc_info=True)
 
         # U5: bound to THIS cast, so a volume signal arriving from a
         # superseded or released connection is inert (the same guard

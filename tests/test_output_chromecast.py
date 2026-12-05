@@ -4519,3 +4519,56 @@ async def test_one_browse_per_sweep_call():
     with patch("app.output.mdns_dbus.discover", browse):
         await backend.sweep_devices()
     assert browse.await_count == 1
+
+
+# ── saved volume survives the device's boot level ─────────────────────────────
+
+async def test_set_device_restores_the_saved_volume_over_the_device_boot_level(cast_mock):
+    """A Cast speaker powered on for the party reports its BOOT volume at
+    connect. set_device adopted that over the level the host last set in
+    Jukeplox, so the slider read 0 and the first track was silent (live
+    report 2026-12-04). With a saved level the device is set to it; the
+    device's own level is adopted only when nothing was ever saved."""
+    from app.output.chromecast import ChromecastBackend
+    cc = _make_cc("Party", "abc-001")
+    cc.status = SimpleNamespace(volume_level=0.0)
+    info = _make_cast_info("Party", "00000000-0000-0000-0000-000000000001")
+    cast_mock["pcc"].get_chromecast_from_cast_info.return_value = cc
+
+    backend = ChromecastBackend()
+    backend._cast_infos["00000000-0000-0000-0000-000000000001"] = info
+    backend._browser = MagicMock()
+    backend._zconf = MagicMock()
+
+    async def get_setting(key):
+        return "0.6" if key.startswith("vol:chromecast:") else None
+
+    with patch("app.database.get_setting", AsyncMock(side_effect=get_setting)), \
+         patch("app.database.set_setting", AsyncMock()):
+        await backend.set_device("00000000-0000-0000-0000-000000000001")
+
+    assert backend._volume == pytest.approx(0.6)
+    cc.set_volume.assert_called_once_with(pytest.approx(0.6))
+    # The restore stamps the echo guard so the device's status echo does not
+    # bounce the slider back to the boot level.
+    assert backend._vol_last_set > 0
+
+
+async def test_set_device_adopts_the_device_level_when_nothing_is_saved(cast_mock):
+    from app.output.chromecast import ChromecastBackend
+    cc = _make_cc("Party", "abc-001")
+    cc.status = SimpleNamespace(volume_level=0.35)
+    info = _make_cast_info("Party", "00000000-0000-0000-0000-000000000001")
+    cast_mock["pcc"].get_chromecast_from_cast_info.return_value = cc
+
+    backend = ChromecastBackend()
+    backend._cast_infos["00000000-0000-0000-0000-000000000001"] = info
+    backend._browser = MagicMock()
+    backend._zconf = MagicMock()
+
+    with patch("app.database.get_setting", AsyncMock(return_value=None)), \
+         patch("app.database.set_setting", AsyncMock()):
+        await backend.set_device("00000000-0000-0000-0000-000000000001")
+
+    assert backend._volume == pytest.approx(0.35)
+    cc.set_volume.assert_not_called()
