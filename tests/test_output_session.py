@@ -3340,3 +3340,66 @@ async def test_attach_without_outage_skips_write_back_on_failure(monkeypatch):
 
     assert ok is False
     assert registered == []
+
+
+# ── a hold entered before the device ever attached (fresh launch, speaker off) ─
+
+async def test_dispatch_failed_before_first_attach_reconnects_the_selected_device(monkeypatch):
+    """Fresh launch with the speaker off: startup reconnect never reached the
+    line that records the backend's device, so ``_device_id`` is None when a
+    guest queues a track and the dispatch fails. The hold used to copy that
+    empty id, declare "no addressable device", arm nothing — and the idle
+    coordinator stands down for any hold, so NOBODY reconnected until a human
+    pressed Apply (rig-reproduced 2026-12-05). The persisted selection still
+    names the device: the hold must reconnect THAT and auto-resume."""
+    import app.state as st
+    from app.output import session
+    sup, timers, rec, clock = _fresh_u3(monkeypatch)
+    backend = FakeResumeBackend(device_id=None)
+    backend.set_device = AsyncMock(side_effect=[RuntimeError("booting"), None])
+    monkeypatch.setattr(st, "_selected_output_backend", "dlna")
+    monkeypatch.setattr(st, "_selected_output_device", "dev-1")
+    with contextlib.ExitStack() as stack:
+        qe, router = _wire_resume(stack, backend)
+        stack.enter_context(patch.object(st, "dlna_backend", backend))
+        await _start_playing(qe, make_track("t1"))
+
+        await session.enter_output_hold("dispatch_failed")
+
+        info = sup.outage_info()
+        assert info is not None and info["device_id"] == "dev-1", \
+            "the hold must take the device from the persisted selection"
+        assert _last_timer(timers).delay == RETRY_BACKOFF_START_S, \
+            "no retry armed — the outage was declared unaddressable"
+
+        _last_timer(timers).fire()               # tick 1 → still booting
+        await _drain()
+        backend.set_device.assert_awaited_with("dev-1")
+        router.play.assert_not_awaited()
+        _last_timer(timers).fire()               # tick 2 → speaker is up
+        await _drain()
+
+        router.play.assert_awaited_once()        # the queued party starts
+        assert session.output_hold_active() is False
+
+
+async def test_dispatch_failed_before_first_attach_ignores_a_foreign_selection(monkeypatch):
+    """The fallback is keyed on the selected BACKEND matching the failed one:
+    a selection on another backend must not be attached through this one."""
+    import app.state as st
+    from app.output import session
+    sup, timers, rec, clock = _fresh_u3(monkeypatch)
+    backend = FakeResumeBackend(device_id=None)
+    monkeypatch.setattr(st, "_selected_output_backend", "chromecast")
+    monkeypatch.setattr(st, "_selected_output_device", "cast-9")
+    with contextlib.ExitStack() as stack:
+        qe, router = _wire_resume(stack, backend)
+        stack.enter_context(patch.object(st, "dlna_backend", backend))
+        await _start_playing(qe, make_track("t1"))
+        n_before = len(timers.timers)
+
+        await session.enter_output_hold("dispatch_failed")
+
+        assert sup.outage_info()["device_id"] == ""
+        assert len(timers.timers) == n_before, "no retry for a foreign selection"
+        backend.set_device.assert_not_awaited()
