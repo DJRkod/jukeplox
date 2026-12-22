@@ -157,6 +157,29 @@ async def proxy_plex_stream(key: str, request: Request):
 _STREAM_RESUME_MAX = 3
 
 
+def _stream_key_tail(url: str) -> str:
+    """Last 40 chars of *url* with any query string removed, so a log line can
+    name the stream without ever carrying a token (Plex puts it after ``?``)."""
+    return (url or "").split("?", 1)[0][-40:]
+
+
+def _resume_outcome(served: int, promised: int | None, gave_up: bool) -> str:
+    if promised is not None and served >= promised:
+        return "completed"
+    return "gave-up" if gave_up else "client-closed"
+
+
+def _log_resume_summary(kind: str, served: int, promised: int | None,
+                        total_resumes: int, gave_up: bool, key: str) -> None:
+    """One INFO line per upstream connection that resumed at least once."""
+    if not total_resumes:
+        return
+    _log.info(
+        "stream proxy: %s connection %s after %d resume(s): %d/%s bytes [%s]",
+        kind, _resume_outcome(served, promised, gave_up), total_resumes, served,
+        promised if promised is not None else "?", _stream_key_tail(key))
+
+
 def _content_range_start(value: str) -> int:
     """Absolute start byte from a ``Content-Range: bytes START-END/TOTAL`` header
     (0 when absent/unparseable — i.e. a plain 200 full-body response)."""
@@ -205,6 +228,8 @@ def _stream_passthrough(
         resp = plex_resp
         sent = 0
         attempts = 0
+        total_resumes = 0
+        gave_up = False
 
         async def _reopen() -> int | None:
             """Re-open the upstream from the next needed byte. Returns the
@@ -247,11 +272,13 @@ def _stream_passthrough(
         async def _resume() -> bool:
             """Re-open until a 206 arrives. False when the budget is spent or
             the reconnect request itself failed: the caller ends the stream."""
+            nonlocal total_resumes
             while attempts < _STREAM_RESUME_MAX:
                 status = await _reopen()
                 if status is None:
                     return False
                 if status == 206:
+                    total_resumes += 1
                     return True
             _log.warning(
                 "stream proxy: upstream truncated at %d/%d bytes; giving "
@@ -271,8 +298,12 @@ def _stream_passthrough(
                                 return          # promised body fully delivered
                             if len(chunk) > room:
                                 chunk = chunk[:room]
-                        yield chunk
+                        # Counted before the hand-off so a receiver that stops
+                        # right after this chunk still has it in the summary's
+                        # served total; a resume only ever follows a completed
+                        # iteration, so its offset is unchanged.
                         sent += len(chunk)
+                        yield chunk
                         attempts = 0            # progress resets the budget
                 except httpx.TransportError as exc:
                     dropped = True
@@ -291,8 +322,10 @@ def _stream_passthrough(
                 # Known length but short (dropped, or a clean-but-early close):
                 # resume from where we stopped, subject to the reconnect budget.
                 if not await _resume():
+                    gave_up = True
                     return
         finally:
+            _log_resume_summary("passthrough", sent, total, total_resumes, gave_up, source_url)
             try:
                 await resp.aclose()
             except Exception:
@@ -353,7 +386,7 @@ async def _wait_bounded(awaitable, timeout_msg: str) -> None:
         pass
 
 
-async def _transcode_to_flac_file(plex_resp, reopen=None) -> str:
+async def _transcode_to_flac_file(plex_resp, reopen=None, stream_key: str = "") -> str:
     """Transcode the upstream Ogg response into a **seekable** temp FLAC file.
 
     Writing to a real file rather than ``pipe:1`` is the whole point: ffmpeg
@@ -417,6 +450,8 @@ async def _transcode_to_flac_file(plex_resp, reopen=None) -> str:
         nonlocal fed
         resp = plex_resp
         attempts = 0
+        total_resumes = 0
+        gave_up = False
         try:
             while True:
                 dropped = False
@@ -455,17 +490,22 @@ async def _transcode_to_flac_file(plex_resp, reopen=None) -> str:
                     _log.warning("stream proxy: transcode upstream truncated at "
                                  "%d/%d bytes; giving up after %d resume "
                                  "attempt(s)", fed, total, attempts)
+                    gave_up = True
                     return
                 attempts += 1
                 _log.info("stream proxy: resuming transcode upstream from byte "
                           "%d (attempt %d/%d)", fed, attempts, _STREAM_RESUME_MAX)
                 resumed = await reopen(fed)
                 if resumed is None:
+                    gave_up = True
                     return
+                total_resumes += 1
                 resp = resumed
         except Exception:
+            gave_up = True
             _log.exception("stream proxy: upstream→ffmpeg feeder failed")
         finally:
+            _log_resume_summary("transcode", fed, total, total_resumes, gave_up, stream_key)
             try:
                 proc.stdin.close()
                 await proc.stdin.wait_closed()
@@ -652,7 +692,8 @@ async def _fetch_and_transcode(plex_url: str, headers: dict | None = None,
         return resp
 
     try:
-        return await _transcode_to_flac_file(plex_resp, reopen=_reopen)
+        return await _transcode_to_flac_file(
+            plex_resp, reopen=_reopen, stream_key=plex_url)
     finally:
         try:
             await current["resp"].aclose()

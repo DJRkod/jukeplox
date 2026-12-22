@@ -334,8 +334,8 @@ async def test_cast_finite_idle_finished_still_advances(cast_mock):
     assert backend._watchdog_task is not None       # watchdog armed for a finite track
     backend._is_playing = True
     _AdvanceListener(backend).new_media_status(_cast_status("IDLE", "FINISHED"))
-    await asyncio.sleep(0)
-    await asyncio.sleep(0)
+    for _ in range(4):                  # loop hop, then the end-of-stream task
+        await asyncio.sleep(0)
     assert advance == [1]
     backend._cancel_watchdog()
 

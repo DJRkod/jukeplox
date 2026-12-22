@@ -111,6 +111,33 @@ WATCHDOG_GRACE_S = 30
 # case from looking like (and being announced as) a hard failure.
 NEAR_END_GRACE_MS = 12_000
 
+# Connection grace (2026-12-21 rig soak F1): launching the receiver app on a
+# Linkplay speaker (WiiM Pro) bounces the Cast socket for under a second while
+# the speaker keeps playing. pychromecast reports LOST, then CONNECTED 0.8 s
+# later, re-opens the media channel and requests a fresh media status by
+# itself. Reporting the LOST at once opened an Outage hold against a device
+# that was audibly fine. So a per-track LOST now waits this long; a media
+# status that says our track is still PLAYING/BUFFERING (or PAUSED while the
+# queue itself is paused) cancels the report, anything else — silence, IDLE,
+# no reconnect — reports exactly as before, just this much later. The backend
+# never requests the status itself: a GET_STATUS sent before the media
+# namespace is back open would launch the Default Media Receiver over another
+# sender's app. Injectable per-instance for tests (``_conn_grace_s``; 0 =
+# report immediately).
+CONNECTION_GRACE_S = 2.5
+
+# When a receiver ERROR is classified, a PLAYING position report is carried
+# forward by its age with no cap (2026-12-21/22 rig soak F2 and its fix arm).
+# Per-track mode never polls and the WiiM Pro pushes NO mid-track status: its
+# only PLAYING report is the one at the start of the track, so at a damaged
+# final frame the snapshot read 0:00 with a 411 s old report, and a 30 s cap
+# (built on a mistaken ~15 s cadence) left the near-end test blind. The device
+# clock runs while PLAYING, so the report's age is the position; a BUFFERING
+# or PAUSED report is used as-is because the clock stopped there. The cost is
+# cosmetic: a receiver that stalls silently near the end and then errors is
+# logged as "at end" instead of a failure; the duration watchdog still owns
+# true stalls.
+
 # Cast stream_type for the flow-mode LOAD (2026-07-11 supervisor plan U10).
 # BUFFERED (unknown-duration) is correct and HARDWARE-CONFIRMED: a 3-hour soak
 # on real Linkplay receivers (JBL Charge 5, WiiM Pro, 2026-08-08) played the
@@ -215,6 +242,11 @@ def _log_flow_task_exc(task: Any) -> None:
         exc = task.exception()
         if exc:
             _log.error("Cast flow task raised: %s", exc, exc_info=exc)
+
+
+def _fmt_ms(ms: int) -> str:
+    s = max(0, int(ms)) // 1000
+    return f"{s // 60}:{s % 60:02d}"
 
 
 def _content_type(stream_url: str, container: str | None, part_path: str = "") -> str:
@@ -442,6 +474,24 @@ class _AdvanceListener:
         if status.player_state in ("PLAYING", "BUFFERING") and status.current_time is not None:
             self._backend._pos_snapshot_ms = int(status.current_time * 1000)
             self._backend._pos_snapshot_at = time.monotonic()
+            self._backend._pos_snapshot_state = str(status.player_state)
+        elif status.player_state == "PAUSED":
+            # The device clock stopped: the snapshot keeps its position but
+            # must not be carried forward by its age at an end-of-stream.
+            self._backend._pos_snapshot_state = "PAUSED"
+        # Connection grace: a live status arriving while a LOST is being held
+        # is the device's own answer. Always hop to the loop and decide there
+        # — the timer handle is loop-owned, this runs on the Cast socket
+        # thread, and the LOST handler itself is still queued behind an
+        # earlier hop, so checking for a pending grace here would race it.
+        loop = self._backend._loop
+        if loop is not None:
+            try:
+                loop.call_soon_threadsafe(
+                    self._backend._settle_connection_grace,
+                    str(status.player_state))
+            except RuntimeError:
+                pass
         # Confirmed-start (2026-07-11 supervisor plan U1): the FIRST PLAYING
         # media status for the current play token is the data-plane proof the
         # receiver is actually rendering this dispatch — play counts key on
@@ -460,7 +510,18 @@ class _AdvanceListener:
         if (self._backend._is_playing
                 and status.player_state == "IDLE"
                 and status.idle_reason in ("FINISHED", "ERROR")):
-            self._backend._on_eos(status.idle_reason)
+            # Decided on the loop, behind any LOST hop queued ahead of it: a
+            # terminal IDLE that answers a held LOST is the outage, not a
+            # track end (see _on_terminal_idle).
+            loop = self._backend._loop
+            if loop is None:
+                self._backend._on_eos(status.idle_reason)
+                return
+            try:
+                loop.call_soon_threadsafe(
+                    self._backend._on_terminal_idle, str(status.idle_reason))
+            except RuntimeError:
+                pass
 
 
 class _ConnectionListener:
@@ -599,6 +660,8 @@ class ChromecastBackend(AttachGeneration):
         self._loop: asyncio.AbstractEventLoop | None = None
         self._pos_snapshot_ms: int = 0
         self._pos_snapshot_at: float = 0.0
+        self._pos_snapshot_state: str | None = None
+        self._seeked_this_track: bool = False
         # Duration watchdog backstop (U2). _play_token is bumped on every
         # play() so a watchdog from a superseded track no-ops instead of
         # force-advancing the wrong one.
@@ -612,6 +675,15 @@ class ChromecastBackend(AttachGeneration):
         # play() and cleared when the first PLAYING status emits the
         # confirmed-start signal. None = nothing awaiting confirmation.
         self._confirm_token: int | None = None
+        # Connection grace (see CONNECTION_GRACE_S): the pending expiry timer,
+        # the cast object and play token captured at LOST (the expiry re-checks
+        # both so a grace can never hold the NEXT track or device), and the
+        # loss time for the blip log line. None interval → the module constant.
+        self._conn_grace_handle: Any = None
+        self._conn_grace_s: float | None = None
+        self._conn_lost_cast: Any = None
+        self._conn_lost_token: int = 0
+        self._conn_lost_at: float = 0.0
 
         # ── Cast flow mode (2026-07-11 supervisor plan U10) ────────────────
         # The live FlowSession while gapless flow playback is active; None =
@@ -1073,6 +1145,7 @@ class ChromecastBackend(AttachGeneration):
         self._listener = None
         self._vol_listener = None
         self._is_playing = False
+        self._cancel_connection_grace()
         if prior_cast is not None:
             _detach_cast(prior_cast, prior_listener, prior_vol_listener)
         # U10: a device switch tears the flow session down IMMEDIATELY — the
@@ -1221,6 +1294,7 @@ class ChromecastBackend(AttachGeneration):
         this backend would otherwise pass the compare-and-swap on the way out
         and adopt a live SocketClient onto a backend nobody owns."""
         self._supersede_attaches()
+        self._cancel_connection_grace()
         cast = self._cast
         listener = self._listener
         vol_listener = self._vol_listener
@@ -1362,6 +1436,7 @@ class ChromecastBackend(AttachGeneration):
         # boundaries against a replaced media session. No-op in plain
         # per-track operation (nothing to tear down).
         await self._flow_teardown()
+        self._cancel_connection_grace()
         # Capture the supervisor's per-dispatch token BEFORE _sync_play: the
         # Cast status thread can report PLAYING while block_until_active is
         # still blocking, and a token captured after the executor call would
@@ -1389,8 +1464,7 @@ class ChromecastBackend(AttachGeneration):
             )
 
     def _sync_play(self, stream_url: str, content_type: str, metadata: Track) -> None:
-        self._pos_snapshot_ms = 0
-        self._pos_snapshot_at = 0.0
+        self._reset_position_snapshot()
         try:
             mc = self._cast.media_controller
             _log.debug("Cast _sync_play: url=%s content_type=%s", stream_url, content_type)
@@ -1519,8 +1593,7 @@ class ChromecastBackend(AttachGeneration):
     def _sync_play_flow(self, stream_url: str, content_type: str,
                         metadata: Track) -> None:
         """The ONE flow LOAD (executor thread, mirrors _sync_play)."""
-        self._pos_snapshot_ms = 0
-        self._pos_snapshot_at = 0.0
+        self._reset_position_snapshot()
         try:
             mc = self._cast.media_controller
             # The flow URL carries the session id, which IS the route's
@@ -1634,8 +1707,7 @@ class ChromecastBackend(AttachGeneration):
                          title: str) -> None:
         """The radio LOAD (executor thread, mirrors _sync_play_flow) — BUFFERED
         stream_type, no seek/duration assumptions."""
-        self._pos_snapshot_ms = 0
-        self._pos_snapshot_at = 0.0
+        self._reset_position_snapshot()
         try:
             mc = self._cast.media_controller
             _log.info("Cast radio LOAD: url=%s content_type=%s stream_type=%s",
@@ -1666,6 +1738,7 @@ class ChromecastBackend(AttachGeneration):
                 status, "current_time", None) is not None:
             self._pos_snapshot_ms = int(status.current_time * 1000)
             self._pos_snapshot_at = time.monotonic()
+            self._pos_snapshot_state = str(status.player_state)
         if status.player_state == "PLAYING":
             # A sustained PLAYING run is what resets the reconnect budget
             # (ADV-5) — mark the connection live so its lifetime is measured.
@@ -1950,6 +2023,7 @@ class ChromecastBackend(AttachGeneration):
             # (get_position / capture_held_position_ms).
             self._pos_snapshot_ms = int(ct * 1000)
             self._pos_snapshot_at = time.monotonic()
+            self._pos_snapshot_state = str(status.player_state)
         if status.player_state == "PLAYING":
             # First PLAYING = the flow LOAD's confirmed start (U1 token from
             # dispatch_play; one-shot). Every PLAYING also advances the
@@ -2289,6 +2363,7 @@ class ChromecastBackend(AttachGeneration):
 
     async def stop(self) -> None:
         self._cancel_watchdog()
+        self._cancel_connection_grace()
         # Radio (U4): stop ends the station — clear the mode so any in-flight
         # reconnect (scheduled just before stop) no-ops instead of re-LOADing a
         # stopped station.
@@ -2376,25 +2451,54 @@ class ChromecastBackend(AttachGeneration):
             _log.warning("Cast radio: connection LOST — scheduling reconnect")
             self._radio_reconnect_schedule()
             return
-        if not self._is_playing:
+        if not self._is_playing and not self._queue_user_paused():
             # pause() flips _is_playing False, so a Cast powered off while
-            # USER-PAUSED lands here with a live session still interrupted —
-            # the Paused→OutagePaused edge (was_paused rides the hold). Only
-            # a plain-idle loss (no current track) is a true no-op.
-            from app import state
-            qs = state.queue_engine.state
-            if qs.current is None or not qs.is_paused:
-                return  # raced our own stop/skip — nothing is being interrupted
-        self._is_playing = False
-        self._cancel_watchdog()
+            # USER-PAUSED still interrupts a live session — the
+            # Paused→OutagePaused edge (was_paused rides the hold). Only a
+            # plain-idle loss (no current track) raced our own stop/skip.
+            return
         if self._in_flow_mode:
-            # U10: capture the held offset from the last DEVICE-reported
-            # position mapped through the stitch timeline BEFORE tearing the
-            # session down (the classifier's hold reads the stash via
-            # capture_held_position_ms after this returns; never two
-            # stitchers across the outage).
+            # U10: flow keeps the synchronous path — the stitcher must be torn
+            # down at once (its pump would keep encoding to a dead consumer)
+            # and the held offset captured from the last DEVICE-reported
+            # position mapped through the stitch timeline BEFORE that (the
+            # classifier's hold reads the stash via capture_held_position_ms
+            # after this returns; never two stitchers across the outage).
+            self._is_playing = False
+            self._cancel_watchdog()
             self._flow_held_capture_ms = self._flow_capture_position_ms()
             self._spawn_flow_teardown()
+            self._report_connection_lost()
+            return
+        grace = (CONNECTION_GRACE_S if self._conn_grace_s is None
+                 else self._conn_grace_s)
+        if grace <= 0:
+            self._interrupt_and_report_lost()
+            return
+        if self._conn_grace_handle is not None:
+            return  # a flapping socket keeps the ORIGINAL deadline
+        # Per-track connection grace: nothing changes but the timer. The
+        # playing flag, the watchdog and the position snapshot are left alone
+        # until expiry so a cancelled blip's track still advances on its own.
+        self._conn_lost_cast = self._cast
+        self._conn_lost_token = self._play_token
+        self._conn_lost_at = time.monotonic()
+        loop = self._loop or asyncio.get_running_loop()
+        self._conn_grace_handle = loop.call_later(grace, self._connection_grace_expired)
+        _log.info("Cast connection LOST — holding the outage report for %.1fs "
+                  "in case the device is still playing", grace)
+
+    def _queue_user_paused(self) -> bool:
+        from app import state
+        qs = state.queue_engine.state
+        return qs.current is not None and bool(qs.is_paused)
+
+    def _interrupt_and_report_lost(self) -> None:
+        self._is_playing = False
+        self._cancel_watchdog()
+        self._report_connection_lost()
+
+    def _report_connection_lost(self) -> None:
         _log.warning("Cast connection LOST mid-playback — reporting outage-suspected")
         from app.output import session
         # U5: name the reporter. This connection outlives a switch away (it is
@@ -2402,6 +2506,47 @@ class ChromecastBackend(AttachGeneration):
         # sleeping hours later must not hold the queue on whatever backend is
         # active now.
         session.notify_outage("connection_lost", backend=self)
+
+    def _connection_grace_expired(self) -> None:
+        """Timer callback: no live status arrived inside the grace. Reports
+        only when the cast object and play token the LOST belonged to are
+        still current and a track is still being interrupted."""
+        self._conn_grace_handle = None
+        cast, token = self._conn_lost_cast, self._conn_lost_token
+        self._conn_lost_cast = None
+        if self._cast is None or self._cast is not cast or self._play_token != token:
+            _log.info("Cast connection grace expired for a superseded dispatch — no report")
+            return
+        if not self._is_playing and not self._queue_user_paused():
+            return
+        self._interrupt_and_report_lost()
+
+    def _settle_connection_grace(self, player_state: str) -> None:
+        """A media status arrived while a LOST is held: PLAYING, BUFFERING, or
+        PAUSED while the queue itself is paused cancels the report."""
+        if self._conn_grace_handle is None:
+            return
+        if self._cast is None or self._cast is not self._conn_lost_cast \
+                or self._play_token != self._conn_lost_token:
+            return
+        live = player_state in ("PLAYING", "BUFFERING") or (
+            player_state == "PAUSED" and self._queue_user_paused())
+        if not live:
+            return
+        blip_s = time.monotonic() - self._conn_lost_at
+        self._cancel_connection_grace()
+        _log.info("Cast connection blip (%.1fs) — device still %s; no hold",
+                  blip_s, player_state)
+
+    def _cancel_connection_grace(self) -> None:
+        handle = self._conn_grace_handle
+        self._conn_grace_handle = None
+        self._conn_lost_cast = None
+        if handle is not None:
+            try:
+                handle.cancel()
+            except Exception:
+                pass
 
     def _on_connection_restored(self) -> None:
         """Loop-side CONNECTED handler (supervisor plan U3). Only meaningful
@@ -2421,6 +2566,20 @@ class ChromecastBackend(AttachGeneration):
 
     # ── EOS ───────────────────────────────────────────────────────────────────
 
+    def _on_terminal_idle(self, reason: str) -> None:
+        """Loop-side terminal IDLE (FINISHED/ERROR) from the per-track status
+        listener. While a LOST is held, the device answering idle is the
+        outage the grace was waiting to confirm, so it reports instead of
+        advancing; otherwise this is the ordinary end of stream. The playing
+        check dedupes a second queued IDLE for the same end."""
+        if not self._is_playing:
+            return
+        if self._conn_grace_handle is not None:
+            self._cancel_connection_grace()
+            self._interrupt_and_report_lost()
+            return
+        self._on_eos(reason)
+
     def _on_eos(self, reason: str = "FINISHED") -> None:
         """End-of-stream entry point. Called from the Cast status thread
         (via _AdvanceListener) and from the duration watchdog. Flips
@@ -2429,35 +2588,46 @@ class ChromecastBackend(AttachGeneration):
         """
         self._is_playing = False
         if self._loop:
-            asyncio.run_coroutine_threadsafe(self._handle_eos(reason), self._loop)
+            asyncio.run_coroutine_threadsafe(
+                self._handle_eos(reason, time.monotonic()), self._loop)
 
-    async def _handle_eos(self, reason: str) -> None:
+    async def _handle_eos(self, reason: str, eos_at: float | None = None) -> None:
         """Log the end-of-stream reason, then advance the queue. Runs on the
         asyncio loop. `reason` is FINISHED for a clean end, ERROR for a
-        receiver failure, or "watchdog" for the hung-stream backstop.
+        receiver failure, or "watchdog" for the hung-stream backstop;
+        `eos_at` is the monotonic time the status arrived (now when omitted).
 
         Cancels any pending watchdog first so a clean/error EOS retires the
         backstop. The watchdog path clears its OWN task ref before awaiting
         this, so this cancel can never cancel the task currently running it
         (the self-cancel trap — see _watchdog)."""
         self._cancel_watchdog()
-        # A receiver ERROR at ~the real end of a *seeked* track is a clean finish
-        # the device mislabeled (no FLAC seektable → seek desync; 2026-06-17).
-        # Treat it as a normal end so it neither logs as a failure nor toasts.
+        self._cancel_connection_grace()
+        pos_ms, age_ms = self._position_at_eos(
+            time.monotonic() if eos_at is None else eos_at)
+        # A receiver ERROR at ~the real end of a track is a clean finish the
+        # device mislabeled: a seek desync without a FLAC seektable
+        # (2026-06-17), or a damaged final frame in the source file
+        # (2026-12-21). Treat it as a normal end so it neither logs as a
+        # failure nor toasts; the line carries enough to tell the two apart.
         near_end = (
             reason == "ERROR"
             and self._duration_ms > 0
-            and self._pos_snapshot_ms >= self._duration_ms - NEAR_END_GRACE_MS
+            and pos_ms >= self._duration_ms - NEAR_END_GRACE_MS
         )
+        where = "at %s of %s (last %s report %ss old%s)" % (
+            _fmt_ms(pos_ms), _fmt_ms(self._duration_ms),
+            self._pos_snapshot_state or "no", max(0, age_ms) // 1000,
+            ", seeked" if self._seeked_this_track else "")
         if reason == "FINISHED" or near_end:
             _log.info(
-                "Cast track ended (reason=%s%s) — advancing",
-                reason, ", at end" if near_end else "",
+                "Cast track ended (reason=%s%s) %s — advancing",
+                reason, ", at end" if near_end else "", where,
             )
         else:
             _log.warning(
-                "Cast playback ended abnormally (reason=%s) — advancing to next track",
-                reason,
+                "Cast playback ended abnormally (reason=%s) %s — advancing to next track",
+                reason, where,
             )
             # Surface the failure to the admin UI (mirrors the AirPlay crash
             # broadcast in airplay.py). Function-local imports keep the output
@@ -2473,6 +2643,25 @@ class ChromecastBackend(AttachGeneration):
                 _log.warning("Cast: failure-event broadcast failed", exc_info=True)
         if self._advance_cb:
             await self._advance_cb()
+
+    def _position_at_eos(self, eos_at: float) -> tuple[int, int]:
+        """(position_ms, report_age_ms) at the moment an end-of-stream status
+        arrived. A PLAYING report is carried forward by its age, however old,
+        because receivers push no mid-track status; a BUFFERING or PAUSED
+        report is used as-is. Not get_position(): _on_eos has already flipped
+        _is_playing."""
+        age_ms = (int((eos_at - self._pos_snapshot_at) * 1000)
+                  if self._pos_snapshot_at > 0 else -1)
+        pos_ms = self._pos_snapshot_ms
+        if self._pos_snapshot_state == "PLAYING" and age_ms >= 0:
+            pos_ms += age_ms
+        return pos_ms, age_ms
+
+    def _reset_position_snapshot(self) -> None:
+        self._pos_snapshot_ms = 0
+        self._pos_snapshot_at = 0.0
+        self._pos_snapshot_state = None
+        self._seeked_this_track = False
 
     async def _watchdog(self, token: int, duration_ms: int) -> None:
         """Backstop for a receiver that ends a track without emitting any
@@ -2564,10 +2753,15 @@ class ChromecastBackend(AttachGeneration):
         position_ms = max(0, position_ms)
         self._pos_snapshot_ms = position_ms
         self._pos_snapshot_at = time.monotonic()
+        self._seeked_this_track = True
         if self._is_playing and self._duration_ms > 0:
             remaining_ms = max(0, self._duration_ms - position_ms)
             self._cancel_watchdog()
             self._play_token += 1
+            if self._conn_grace_handle is not None:
+                # Same track, new token: a held LOST follows the seek rather
+                # than being dropped as a superseded dispatch.
+                self._conn_lost_token = self._play_token
             self._watchdog_task = asyncio.create_task(
                 self._watchdog(self._play_token, remaining_ms)
             )

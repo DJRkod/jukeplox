@@ -761,6 +761,155 @@ async def test_passthrough_clean_stream_yields_all_and_closes():
     assert up.closed and client.closed
 
 
+# ── Per-connection resume summary ─────────────────────────────────────────────
+#
+# A Cast track is many upstream connections. Each connection that needed at
+# least one resume leaves one INFO line saying how it ended, so a soak can group
+# resumes by stream key instead of counting individual "resuming" lines.
+
+_KEYED_URL = "http://192.0.2.10:32400/library/parts/1/2/file.flac?X-Plex-Token=SECRETTOKEN"
+
+
+def _resume_summaries(caplog):
+    return [r for r in caplog.records
+            if r.name == "app.api.stream" and r.levelno == logging.INFO
+            and "resume(s)" in r.getMessage()]
+
+
+async def test_passthrough_resume_summary_after_two_resumes_to_completion(caplog):
+    """Two truncations, two 206 resumes, full body delivered: exactly one
+    summary line, saying completed, the full byte count and two resumes, and
+    never carrying the token that rides in the URL's query string."""
+    from app.api import stream as s
+
+    caplog.set_level(logging.INFO, logger="app.api.stream")
+    full = bytes(range(256)) * 40          # 10240 bytes
+    total = len(full)
+    first = _ByteResp(
+        [full[:3000]], {"content-length": str(total)}, raise_after=True)
+    second = _ByteResp(
+        [full[3000:6000]],
+        {"content-length": str(total - 3000),
+         "content-range": f"bytes 3000-{total - 1}/{total}"},
+        raise_after=True)
+    third = _ByteResp(
+        [full[6000:]],
+        {"content-length": str(total - 6000),
+         "content-range": f"bytes 6000-{total - 1}/{total}"})
+    client = _ResumeClient([second, third])
+
+    body = await _drain(s._stream_passthrough(first, client, _KEYED_URL, {}))
+
+    assert body == full
+    found = _resume_summaries(caplog)
+    assert len(found) == 1
+    msg = found[0].getMessage()
+    assert "completed" in msg
+    assert f"{total}/{total}" in msg
+    assert "2 resume" in msg
+    assert "file.flac" in msg              # the stream key's tail identifies it
+    assert "SECRETTOKEN" not in msg and "X-Plex-Token" not in msg and "?" not in msg
+
+
+async def test_passthrough_clean_stream_logs_no_resume_summary(caplog):
+    """A connection that never needed a resume leaves no summary line."""
+    from app.api import stream as s
+
+    caplog.set_level(logging.INFO, logger="app.api.stream")
+    full = b"abcdef" * 1000
+    up = _ByteResp(
+        [full[i:i + 4096] for i in range(0, len(full), 4096)],
+        {"content-length": str(len(full))})
+
+    body = await _drain(s._stream_passthrough(up, _ResumeClient([]), _KEYED_URL, {}))
+
+    assert body == full
+    assert _resume_summaries(caplog) == []
+
+
+async def test_passthrough_resume_summary_when_client_closes_early(caplog):
+    """One truncation and one 206 resume, then the receiver stops reading before
+    the promised length: the summary says client-closed with bytes served below
+    bytes promised."""
+    from app.api import stream as s
+
+    caplog.set_level(logging.INFO, logger="app.api.stream")
+    full = bytes(range(256)) * 40          # 10240 bytes
+    total = len(full)
+    first = _ByteResp(
+        [full[:4096]], {"content-length": str(total)}, raise_after=True)
+    second = _ByteResp(
+        [full[4096:8192], full[8192:]],
+        {"content-length": str(total - 4096),
+         "content-range": f"bytes 4096-{total - 1}/{total}"})
+    client = _ResumeClient([second])
+
+    body_iter = s._stream_passthrough(first, client, _KEYED_URL, {}).body_iterator
+    got = [await body_iter.__anext__(), await body_iter.__anext__()]
+    assert b"".join(got) == full[:8192]
+    await body_iter.aclose()               # the receiver stopped reading
+
+    found = _resume_summaries(caplog)
+    assert len(found) == 1
+    msg = found[0].getMessage()
+    assert "client-closed" in msg
+    assert f"8192/{total}" in msg
+    assert "1 resume" in msg
+
+
+async def test_passthrough_resume_summary_when_budget_spent(monkeypatch, caplog):
+    """Resumes that succeed (206) but never make progress exhaust the budget:
+    the existing give-up warning is still logged, plus one gave-up summary."""
+    from app.api import stream as s
+
+    caplog.set_level(logging.INFO, logger="app.api.stream")
+    monkeypatch.setattr(s, "_STREAM_RESUME_MAX", 2)
+    total = 10000
+    first = _ByteResp(
+        [b"x" * 100], {"content-length": str(total)}, raise_after=True)
+    resumes = [
+        _ByteResp(
+            [],
+            {"content-length": str(total - 100),
+             "content-range": f"bytes 100-{total - 1}/{total}"},
+            raise_after=True)
+        for _ in range(5)
+    ]
+    client = _ResumeClient(resumes)
+
+    body = await _drain(s._stream_passthrough(first, client, _KEYED_URL, {}))
+
+    assert body == b"x" * 100
+    assert any("giving up" in r.getMessage() for r in caplog.records)
+    found = _resume_summaries(caplog)
+    assert len(found) == 1
+    msg = found[0].getMessage()
+    assert "gave-up" in msg
+    assert f"100/{total}" in msg
+    assert "2 resume" in msg
+
+
+async def test_passthrough_non_206_resumes_alone_log_no_summary(monkeypatch, caplog):
+    """Resume attempts answered with 503 never succeed, so the connection had
+    zero resumes and leaves no summary (the give-up warning still appears)."""
+    from app.api import stream as s
+
+    caplog.set_level(logging.INFO, logger="app.api.stream")
+    monkeypatch.setattr(s, "_STREAM_RESUME_MAX", 2)
+    first = _ByteResp(
+        [b"x" * 100], {"content-length": "10000"}, raise_after=True)
+    denials = []
+    for _ in range(5):
+        d = _ByteResp([b"<html>503</html>"], {"content-type": "text/html"})
+        d.status_code = 503
+        denials.append(d)
+
+    await _drain(s._stream_passthrough(first, _ResumeClient(denials), _KEYED_URL, {}))
+
+    assert any("giving up" in r.getMessage() for r in caplog.records)
+    assert _resume_summaries(caplog) == []
+
+
 # ── Transcode feeder lifetime (#38) ───────────────────────────────────────────
 #
 # A prefetch transcode that gets cancelled (the host skipped) used to leave its
@@ -1063,6 +1212,34 @@ async def test_transcode_does_not_resume_when_reopen_declines(tmp_path, caplog):
 
     assert calls == [len(data) // 2]
     assert not _errors(caplog)
+
+
+@pytest.mark.skipif(not _ffmpeg_tools_available(), reason="ffmpeg/ffprobe not installed")
+async def test_transcode_resume_summary_after_one_resume(tmp_path, caplog):
+    """A transcode feed that dropped once and resumed once leaves one summary
+    line labelled transcode, with the outcome, byte counts and resume total."""
+    from app.api import stream as s
+
+    caplog.set_level(logging.INFO, logger="app.api.stream")
+    data = _make_ogg(tmp_path, 5).read_bytes()
+
+    async def reopen(offset):
+        return _TruncatingResp(data, cut=0, offset=offset, drop=False)
+
+    out_path = await s._transcode_to_flac_file(
+        _TruncatingResp(data, cut=len(data) // 2), reopen=reopen,
+        stream_key="http://192.0.2.10:32400/library/parts/1/2/file.ogg?X-Plex-Token=SECRETTOKEN")
+    os.unlink(out_path)
+
+    found = _resume_summaries(caplog)
+    assert len(found) == 1
+    msg = found[0].getMessage()
+    assert "transcode" in msg
+    assert "completed" in msg
+    assert f"{len(data)}/{len(data)}" in msg
+    assert "1 resume" in msg
+    assert "file.ogg" in msg
+    assert "SECRETTOKEN" not in msg and "?" not in msg
 
 
 @pytest.mark.skipif(not _ffmpeg_tools_available(), reason="ffmpeg/ffprobe not installed")
