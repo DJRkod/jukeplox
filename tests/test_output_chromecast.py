@@ -571,8 +571,7 @@ async def test_eos_listener_fires_advance(cast_mock):
     listener = _AdvanceListener(backend)
     listener.new_media_status(status)
 
-    await asyncio.sleep(0)
-    await asyncio.sleep(0)
+    await _drain()                      # loop hop, then the end-of-stream task
     assert advance_called
 
 
@@ -1047,6 +1046,179 @@ async def test_handle_eos_midtrack_error_still_broadcasts(cast_mock):
 
     assert advance_called
     broadcast.assert_called_once()
+
+
+async def test_handle_eos_near_end_uses_position_extrapolated_from_playing_report(cast_mock, caplog):
+    """A damaged final frame: the receiver reports ERROR ~4 s before the end
+    while its last PLAYING report is 15 s stale (it decodes ahead and pushes
+    status on its own cadence). Extrapolating that report to the moment of the
+    ERROR lands inside the near-end window: a clean finish, no failure toast,
+    and an INFO line that names where in the track it happened."""
+    import logging
+    import time as _t
+    from unittest.mock import patch as _patch
+    from app.output.chromecast import ChromecastBackend
+    advance_called = []
+
+    async def advance():
+        advance_called.append(True)
+
+    backend = ChromecastBackend(advance_cb=advance)
+    backend._duration_ms = 417_240
+    backend._pos_snapshot_ms = 405_900
+    backend._pos_snapshot_at = _t.monotonic() - 15.0
+    backend._pos_snapshot_state = "PLAYING"
+    broadcast = AsyncMock()
+    with caplog.at_level(logging.INFO, logger="app.output.chromecast"), \
+            _patch("app.events.bus.manager.broadcast_to_admins", broadcast):
+        await backend._handle_eos("ERROR")
+
+    assert advance_called
+    broadcast.assert_not_called()
+    lines = [r for r in caplog.records if "ended" in r.getMessage()]
+    assert len(lines) == 1 and lines[0].levelno == logging.INFO
+    msg = lines[0].getMessage()
+    assert "7:00" in msg and "6:57" in msg          # position ~ 7:00 of 6:57, both named
+    assert "15" in msg                               # the report's age is in the line
+
+
+async def test_handle_eos_midtrack_error_log_names_position_and_duration(cast_mock, caplog):
+    """A real mid-track failure keeps the warning and the toast, and the line
+    now says where it happened so it can never read like an end-of-file case."""
+    import logging
+    import time as _t
+    from unittest.mock import patch as _patch
+    from app.output.chromecast import ChromecastBackend
+    backend = ChromecastBackend(advance_cb=AsyncMock())
+    backend._duration_ms = 310_000
+    backend._pos_snapshot_ms = 40_000
+    backend._pos_snapshot_at = _t.monotonic() - 1.0
+    backend._pos_snapshot_state = "PLAYING"
+    broadcast = AsyncMock()
+    with caplog.at_level(logging.INFO, logger="app.output.chromecast"), \
+            _patch("app.events.bus.manager.broadcast_to_admins", broadcast):
+        await backend._handle_eos("ERROR")
+    broadcast.assert_called_once()
+    warn = [r for r in caplog.records if r.levelno == logging.WARNING and "abnormally" in r.getMessage()]
+    assert len(warn) == 1
+    assert "0:41" in warn[0].getMessage() and "5:10" in warn[0].getMessage()
+
+
+async def test_handle_eos_buffering_report_is_not_extrapolated(cast_mock):
+    """A receiver that stalled in BUFFERING and then errored is a failure even
+    when the stall began near the end: only a PLAYING report extrapolates."""
+    import time as _t
+    from unittest.mock import patch as _patch
+    from app.output.chromecast import ChromecastBackend
+    backend = ChromecastBackend(advance_cb=AsyncMock())
+    backend._duration_ms = 417_000
+    backend._pos_snapshot_ms = 400_000
+    backend._pos_snapshot_at = _t.monotonic() - 20.0
+    backend._pos_snapshot_state = "BUFFERING"
+    broadcast = AsyncMock()
+    with _patch("app.events.bus.manager.broadcast_to_admins", broadcast):
+        await backend._handle_eos("ERROR")
+    broadcast.assert_called_once()
+
+
+async def test_handle_eos_extrapolates_from_the_start_report_across_the_whole_track(cast_mock, caplog):
+    """The WiiM pushes no mid-track status: its only PLAYING report is at the
+    start. A damaged final frame 411 s later must still read as the end of a
+    417 s track, so the report's age is trusted however old it is."""
+    import logging
+    import time as _t
+    from unittest.mock import patch as _patch
+    from app.output.chromecast import ChromecastBackend
+    backend = ChromecastBackend(advance_cb=AsyncMock())
+    backend._duration_ms = 417_240
+    backend._pos_snapshot_ms = 0
+    backend._pos_snapshot_at = _t.monotonic() - 411.0
+    backend._pos_snapshot_state = "PLAYING"
+    broadcast = AsyncMock()
+    with caplog.at_level(logging.INFO, logger="app.output.chromecast"), \
+            _patch("app.events.bus.manager.broadcast_to_admins", broadcast):
+        await backend._handle_eos("ERROR")
+    broadcast.assert_not_called()
+    line = [r for r in caplog.records if "ended" in r.getMessage()][0]
+    assert line.levelno == logging.INFO and "6:51" in line.getMessage()
+
+
+async def test_handle_eos_old_playing_report_far_from_end_is_still_a_failure(cast_mock):
+    """Carrying the start report forward does not hide a real mid-track
+    failure: 40 s into a 310 s track is nowhere near the end."""
+    import time as _t
+    from unittest.mock import patch as _patch
+    from app.output.chromecast import ChromecastBackend
+    backend = ChromecastBackend(advance_cb=AsyncMock())
+    backend._duration_ms = 310_000
+    backend._pos_snapshot_ms = 0
+    backend._pos_snapshot_at = _t.monotonic() - 40.0
+    backend._pos_snapshot_state = "PLAYING"
+    broadcast = AsyncMock()
+    with _patch("app.events.bus.manager.broadcast_to_admins", broadcast):
+        await backend._handle_eos("ERROR")
+    broadcast.assert_called_once()
+
+
+async def test_paused_report_stops_near_end_extrapolation(cast_mock):
+    """A PAUSED status after a PLAYING report means the clock stopped: an ERROR
+    after a long pause must not be carried forward into the near-end window."""
+    import time as _t
+    from unittest.mock import patch as _patch
+    from app.output.chromecast import ChromecastBackend, _AdvanceListener
+    backend = ChromecastBackend(advance_cb=AsyncMock())
+    backend._duration_ms = 417_000
+    _AdvanceListener(backend).new_media_status(_pstatus("PLAYING", current_time=400.0))
+    _AdvanceListener(backend).new_media_status(_pstatus("PAUSED", current_time=400.0))
+    backend._pos_snapshot_at = _t.monotonic() - 20.0
+    broadcast = AsyncMock()
+    with _patch("app.events.bus.manager.broadcast_to_admins", broadcast):
+        await backend._handle_eos("ERROR")
+    broadcast.assert_called_once()
+
+
+async def test_handle_eos_watchdog_reason_line_names_position(cast_mock, caplog):
+    """The forced-advance path shares the abnormal-end line, so it too says
+    where the receiver was and how stale that reading is."""
+    import logging
+    import time as _t
+    from unittest.mock import patch as _patch
+    from app.output.chromecast import ChromecastBackend
+    backend = ChromecastBackend(advance_cb=AsyncMock())
+    backend._duration_ms = 180_000
+    backend._pos_snapshot_ms = 120_000
+    backend._pos_snapshot_at = _t.monotonic() - 70.0
+    backend._pos_snapshot_state = "PLAYING"
+    with caplog.at_level(logging.WARNING, logger="app.output.chromecast"), \
+            _patch("app.events.bus.manager.broadcast_to_admins", AsyncMock()):
+        await backend._handle_eos("watchdog")
+    warn = [r for r in caplog.records if "abnormally" in r.getMessage()]
+    assert len(warn) == 1
+    msg = warn[0].getMessage()
+    # 2:00 report carried 70 s forward: the receiver clock ran past the 3:00 end
+    assert "3:10" in msg and "3:00" in msg and "70" in msg
+
+
+async def test_status_listener_records_last_player_state_and_seek_flag(cast_mock):
+    """The status handler remembers which state the snapshot came from, play
+    resets it along with the seek flag, and seek sets the flag."""
+    from app.output.chromecast import ChromecastBackend, _AdvanceListener
+    cc = _make_cc()
+    backend = ChromecastBackend()
+    backend._cast = cc
+    await backend.play("http://192.0.2.10/a.flac", make_track())
+    assert backend._pos_snapshot_state is None
+    assert backend._seeked_this_track is False
+    _AdvanceListener(backend).new_media_status(_pstatus("BUFFERING", current_time=1.0))
+    assert backend._pos_snapshot_state == "BUFFERING"
+    _AdvanceListener(backend).new_media_status(_pstatus("PLAYING", current_time=2.0))
+    assert backend._pos_snapshot_state == "PLAYING"
+    await backend.seek(60_000)
+    assert backend._seeked_this_track is True
+    await backend.play("http://192.0.2.10/b.flac", make_track())
+    assert backend._seeked_this_track is False
+    assert backend._pos_snapshot_state is None
+    backend._cancel_watchdog()
 
 
 async def test_seek_reanchors_and_rearms_watchdog(cast_mock):
@@ -1902,6 +2074,7 @@ async def test_connection_lost_while_playing_reports_outage(cast_mock, fresh_sup
     backend._cast = cc
     backend._is_playing = True
     backend._loop = _asyncio.get_running_loop()
+    backend._conn_grace_s = 0                    # report at once; the grace has its own tests
 
     status = MagicMock()
     status.status = "LOST"
@@ -1958,6 +2131,7 @@ async def test_connection_lost_while_user_paused_reports_outage(
     backend._cast = cc
     backend._is_playing = False                  # pause() already flipped it
     backend._loop = _asyncio.get_running_loop()
+    backend._conn_grace_s = 0                    # report at once; the grace has its own tests
 
     status = MagicMock()
     status.status = "LOST"
@@ -2295,6 +2469,7 @@ async def test_connection_lost_from_non_active_backend_opens_no_hold(
     backend._cast = cc
     backend._is_playing = True
     backend._loop = _asyncio.get_running_loop()
+    backend._conn_grace_s = 0                    # report at once; the grace has its own tests
     # Switched away: Direct is the active output now.
     monkeypatch.setattr(st, "output_router", SimpleNamespace(active=object()))
 
@@ -2323,6 +2498,7 @@ async def test_connection_lost_from_active_backend_still_reports(
     backend._cast = cc
     backend._is_playing = True
     backend._loop = _asyncio.get_running_loop()
+    backend._conn_grace_s = 0                    # report at once; the grace has its own tests
     monkeypatch.setattr(st, "output_router", SimpleNamespace(active=backend))
 
     status = MagicMock()
@@ -2330,6 +2506,313 @@ async def test_connection_lost_from_active_backend_still_reports(
     _ConnectionListener(backend, cc).new_connection_status(status)
     await _asyncio.sleep(0)
 
+    assert outages == ["connection_lost"]
+
+
+
+# ── connection grace: a socket blip settled by the device's own status ──────
+
+def _lost(backend, cc):
+    from app.output.chromecast import _ConnectionListener
+    status = MagicMock()
+    status.status = "LOST"
+    _ConnectionListener(backend, cc).new_connection_status(status)
+
+
+def _connected(backend, cc):
+    from app.output.chromecast import _ConnectionListener
+    status = MagicMock()
+    status.status = "CONNECTED"
+    _ConnectionListener(backend, cc).new_connection_status(status)
+
+
+def _media(backend, player_state, current_time=12.0, idle_reason=None):
+    from app.output.chromecast import _AdvanceListener
+    _AdvanceListener(backend).new_media_status(
+        _pstatus(player_state, idle_reason=idle_reason, current_time=current_time))
+
+
+def _playing_backend(advance=None):
+    """A per-track backend mid-track with a live watchdog task to observe."""
+    import asyncio as _asyncio
+    from app.output.chromecast import ChromecastBackend
+    backend = ChromecastBackend(advance_cb=advance)
+    cc = _make_cc()
+    backend._cast = cc
+    backend._is_playing = True
+    backend._loop = _asyncio.get_running_loop()
+    backend._play_token = 7
+    backend._duration_ms = 180_000
+    backend._watchdog_task = _asyncio.get_running_loop().create_task(_asyncio.sleep(30))
+    return backend, cc
+
+
+async def test_connection_blip_settled_by_playing_status_opens_no_hold(
+        cast_mock, fresh_supervisor, caplog):
+    """LOST then CONNECTED then a PLAYING status for our track inside the
+    grace is a blip, not an outage: no report, no hold, playback state and
+    the watchdog untouched, and one informational line so the blip stays
+    countable in the log."""
+    import asyncio as _asyncio
+    import logging
+    sup, timers, rec = fresh_supervisor
+    outages = []
+    sup.add_outage_listener(lambda token, track, reason: outages.append(reason))
+    backend, cc = _playing_backend()
+    backend._conn_grace_s = 0.3
+    try:
+        with caplog.at_level(logging.INFO, logger="app.output.chromecast"):
+            _lost(backend, cc)
+            await _drain()
+            assert backend._is_playing is True          # nothing flipped at LOST
+            _connected(backend, cc)
+            _media(backend, "PLAYING", current_time=41.0)
+            await _asyncio.sleep(0.45)
+        assert outages == []
+        assert backend._is_playing is True
+        assert not backend._watchdog_task.done()
+        blips = [r for r in caplog.records
+                 if r.levelno == logging.INFO and "blip" in r.getMessage()]
+        assert len(blips) == 1
+    finally:
+        backend._cancel_watchdog()
+
+
+async def test_connection_lost_without_reconnect_reports_after_grace(
+        cast_mock, fresh_supervisor):
+    """A loss nothing reconnects reports connection_lost once the grace
+    expires — the same report as before, just later — and only then flips
+    playback off and retires the watchdog."""
+    import asyncio as _asyncio
+    sup, timers, rec = fresh_supervisor
+    outages = []
+    sup.add_outage_listener(lambda token, track, reason: outages.append(reason))
+    backend, cc = _playing_backend()
+    backend._conn_grace_s = 0.1
+    _lost(backend, cc)
+    await _asyncio.sleep(0.02)
+    assert outages == []                                 # still inside the grace
+    assert backend._is_playing is True
+    await _asyncio.sleep(0.2)
+    assert outages == ["connection_lost"]
+    assert backend._is_playing is False
+    assert backend._watchdog_task is None
+
+
+async def test_connection_blip_with_idle_or_silent_device_still_reports(
+        cast_mock, fresh_supervisor):
+    """A reconnect whose device answers IDLE, or never answers, is a real
+    outage: the report fires when the grace expires."""
+    import asyncio as _asyncio
+    sup, timers, rec = fresh_supervisor
+    outages = []
+    sup.add_outage_listener(lambda token, track, reason: outages.append(reason))
+    backend, cc = _playing_backend()
+    backend._conn_grace_s = 0.1
+    _lost(backend, cc)
+    _connected(backend, cc)
+    _media(backend, "IDLE", current_time=None)
+    await _asyncio.sleep(0.25)
+    assert outages == ["connection_lost"]
+    backend._cancel_watchdog()
+
+    outages.clear()
+    backend2, cc2 = _playing_backend()
+    backend2._conn_grace_s = 0.1
+    _lost(backend2, cc2)
+    _connected(backend2, cc2)                            # no media status at all
+    await _asyncio.sleep(0.25)
+    assert outages == ["connection_lost"]
+    backend2._cancel_watchdog()
+
+
+async def test_connection_blip_while_user_paused_settled_by_paused_status(
+        cast_mock, fresh_supervisor, monkeypatch):
+    """A blip during a user pause: the device answering PAUSED while the queue
+    itself is paused is a non-event, so no hold and no re-load."""
+    import asyncio as _asyncio
+    import app.state as st
+    from app.output.chromecast import ChromecastBackend
+    sup, timers, rec = fresh_supervisor
+    outages = []
+    sup.add_outage_listener(lambda token, track, reason: outages.append(reason))
+    fake_qe = MagicMock()
+    fake_qe.state.current = object()
+    fake_qe.state.is_paused = True
+    monkeypatch.setattr(st, "queue_engine", fake_qe)
+    backend = ChromecastBackend()
+    cc = _make_cc()
+    backend._cast = cc
+    backend._is_playing = False                          # pause() already flipped it
+    backend._loop = _asyncio.get_running_loop()
+    backend._conn_grace_s = 0.1
+    _lost(backend, cc)
+    _connected(backend, cc)
+    _media(backend, "PAUSED", current_time=30.0)
+    await _asyncio.sleep(0.25)
+    assert outages == []
+
+
+async def test_connection_grace_retired_by_own_stop_play_or_release(
+        cast_mock, fresh_supervisor):
+    """A grace must never hold the next track or device: our own stop, a new
+    play, or releasing the connection inside the grace drops the pending
+    report without a hold."""
+    import asyncio as _asyncio
+    sup, timers, rec = fresh_supervisor
+    outages = []
+    sup.add_outage_listener(lambda token, track, reason: outages.append(reason))
+
+    backend, cc = _playing_backend()
+    backend._conn_grace_s = 0.1
+    _lost(backend, cc)
+    await _drain()
+    await backend.stop()
+    await _asyncio.sleep(0.25)
+    assert outages == []
+
+    backend, cc = _playing_backend()
+    backend._conn_grace_s = 0.1
+    _lost(backend, cc)
+    await _drain()
+    await backend.play("http://192.0.2.10/next", make_track())   # next track
+    await _asyncio.sleep(0.25)
+    assert outages == []
+    assert backend._is_playing is True                   # the new track is untouched
+    backend._cancel_watchdog()
+
+    backend, cc = _playing_backend()
+    backend._conn_grace_s = 0.1
+    _lost(backend, cc)
+    await _drain()
+    backend.release()
+    await _asyncio.sleep(0.25)
+    assert outages == []
+
+
+async def test_connection_grace_dropped_when_cast_changed(
+        cast_mock, fresh_supervisor):
+    """A device switch that adopted a new cast object inside the grace: the
+    expiry sees a different cast and reports nothing against the new device."""
+    import asyncio as _asyncio
+    sup, timers, rec = fresh_supervisor
+    outages = []
+    sup.add_outage_listener(lambda token, track, reason: outages.append(reason))
+    backend, cc = _playing_backend()
+    backend._conn_grace_s = 0.1
+    _lost(backend, cc)
+    await _drain()
+    backend._cast = _make_cc("New", "abc-002")           # set_device adopted another
+    await _asyncio.sleep(0.25)
+    assert outages == []
+    backend._cancel_watchdog()
+
+
+async def test_connection_blip_cancelled_track_still_finishes(
+        cast_mock, fresh_supervisor):
+    """After a settled blip the track still ends normally: a later FINISHED
+    advances exactly once (the playing flag and watchdog were never retired)."""
+    import asyncio as _asyncio
+    sup, timers, rec = fresh_supervisor
+    advance_called = []
+
+    async def advance():
+        advance_called.append(True)
+
+    backend, cc = _playing_backend(advance)
+    backend._conn_grace_s = 0.1
+    _lost(backend, cc)
+    _connected(backend, cc)
+    _media(backend, "PLAYING", current_time=50.0)
+    await _asyncio.sleep(0.2)
+    _media(backend, "IDLE", current_time=None, idle_reason="FINISHED")
+    await _asyncio.sleep(0.05)
+    await _drain()
+    assert advance_called == [True]
+
+
+async def test_terminal_idle_inside_grace_reports_outage_not_advance(
+        cast_mock, fresh_supervisor):
+    """A reconnect whose device answers IDLE with reason ERROR inside the grace
+    is an outage, not a track end: the held LOST reports and the queue is not
+    advanced (before the grace existed the LOST had already flipped playback
+    off, so that IDLE was ignored)."""
+    import asyncio as _asyncio
+    sup, timers, rec = fresh_supervisor
+    outages = []
+    sup.add_outage_listener(lambda token, track, reason: outages.append(reason))
+    advance_called = []
+
+    async def advance():
+        advance_called.append(True)
+
+    backend, cc = _playing_backend(advance)
+    backend._conn_grace_s = 0.3
+    _lost(backend, cc)
+    _connected(backend, cc)
+    _media(backend, "IDLE", current_time=None, idle_reason="ERROR")
+    await _asyncio.sleep(0.1)
+    await _drain()
+    assert outages == ["connection_lost"]
+    assert advance_called == []
+    assert backend._is_playing is False
+
+
+async def test_seek_during_grace_keeps_the_held_report_alive(
+        cast_mock, fresh_supervisor):
+    """A seek on the same track while a LOST is held re-arms the watchdog with
+    a new play token; the grace must follow that token so a device that then
+    stays silent is still reported at expiry."""
+    import asyncio as _asyncio
+    sup, timers, rec = fresh_supervisor
+    outages = []
+    sup.add_outage_listener(lambda token, track, reason: outages.append(reason))
+    backend, cc = _playing_backend()
+    backend._conn_grace_s = 0.15
+    _lost(backend, cc)
+    await _drain()
+    await backend.seek(60_000)                           # socket back; the seek is sent
+    await _asyncio.sleep(0.3)
+    assert outages == ["connection_lost"]
+    backend._cancel_watchdog()
+
+
+async def test_paused_status_on_a_playing_queue_leaves_grace_pending(
+        cast_mock, fresh_supervisor, monkeypatch):
+    """PAUSED only settles a grace when the queue itself is paused; a device
+    that answers PAUSED while we think we are playing is not proof of life."""
+    import asyncio as _asyncio
+    import app.state as st
+    sup, timers, rec = fresh_supervisor
+    outages = []
+    sup.add_outage_listener(lambda token, track, reason: outages.append(reason))
+    fake_qe = MagicMock()
+    fake_qe.state.current = object()
+    fake_qe.state.is_paused = False
+    monkeypatch.setattr(st, "queue_engine", fake_qe)
+    backend, cc = _playing_backend()
+    backend._conn_grace_s = 0.1
+    _lost(backend, cc)
+    _connected(backend, cc)
+    _media(backend, "PAUSED", current_time=30.0)
+    await _asyncio.sleep(0.25)
+    assert outages == ["connection_lost"]
+
+
+async def test_second_lost_inside_grace_keeps_original_deadline(
+        cast_mock, fresh_supervisor):
+    """A flapping socket cannot postpone the hold: a second LOST while a grace
+    is pending does not restart the timer."""
+    import asyncio as _asyncio
+    sup, timers, rec = fresh_supervisor
+    outages = []
+    sup.add_outage_listener(lambda token, track, reason: outages.append(reason))
+    backend, cc = _playing_backend()
+    backend._conn_grace_s = 0.3
+    _lost(backend, cc)
+    await _asyncio.sleep(0.18)
+    _lost(backend, cc)                                   # would push to ~0.48 s if restarted
+    await _asyncio.sleep(0.18)                           # 0.36 s after the first LOST
     assert outages == ["connection_lost"]
 
 
