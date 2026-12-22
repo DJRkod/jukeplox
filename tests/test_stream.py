@@ -638,6 +638,76 @@ async def test_passthrough_resume_offset_accounts_for_client_range():
     assert hdrs["Range"] == f"bytes={base + 400}-"   # 1000 + 400 delivered
 
 
+async def test_passthrough_resume_rejects_non_206_body():
+    """2026-12-20 live rig: a resume request answered HTTP 503 (Plex briefly
+    unavailable) was forwarded as if it were the next slice of audio — its
+    error body landed inside the FLAC stream, the Cast receiver hit the
+    corrupt frame and reported idle_reason=ERROR, and the track skipped. A
+    non-206 resume response is NOT audio: its body must never reach the client,
+    and the proxy must try again from the same byte."""
+    from app.api import stream as s
+
+    full = bytes(range(256)) * 40          # 10240 bytes
+    total = len(full)
+    split = 4096
+    first = _ByteResp(
+        [full[:split]],
+        {"content-length": str(total), "content-type": "audio/flac"},
+        raise_after=True,
+    )
+    garbage = b"<html>503 Service Unavailable</html>"
+    denied = _ByteResp([garbage], {"content-type": "text/html",
+                                   "content-length": str(len(garbage))})
+    denied.status_code = 503
+    good = _ByteResp(
+        [full[split:]],
+        {"content-length": str(total - split),
+         "content-range": f"bytes {split}-{total - 1}/{total}",
+         "content-type": "audio/flac"},
+    )
+    client = _ResumeClient([denied, good])
+    seen: list[int] = []
+
+    resp = s._stream_passthrough(
+        first, client, "http://plex/file.flac", {}, on_status=seen.append)
+    body = await _drain(resp)
+
+    assert garbage not in body             # the error page is not audio
+    assert body == full                    # the real bytes arrived intact
+    assert [h["Range"] for _u, h in client.requests] == [
+        f"bytes={split}-", f"bytes={split}-"]   # retried from the SAME offset
+    assert 503 in seen                     # the status is still reported
+    assert denied.closed and good.closed and client.closed
+
+
+async def test_passthrough_persistent_non_206_resume_is_bounded(monkeypatch):
+    """A source that keeps answering a resume with 503 counts against the
+    resume budget like a dropped connection — no infinite loop, nothing of
+    the error bodies delivered."""
+    from app.api import stream as s
+
+    monkeypatch.setattr(s, "_STREAM_RESUME_MAX", 2)
+    total = 10000
+    first = _ByteResp(
+        [b"x" * 100],
+        {"content-length": str(total), "content-type": "audio/flac"},
+        raise_after=True,
+    )
+    denials = []
+    for _ in range(5):
+        d = _ByteResp([b"<html>503</html>"], {"content-type": "text/html"})
+        d.status_code = 503
+        denials.append(d)
+    client = _ResumeClient(denials)
+
+    resp = s._stream_passthrough(first, client, "http://plex/f", {})
+    body = await _drain(resp)              # must not raise
+
+    assert body == b"x" * 100             # only the real audio bytes
+    assert len(client.requests) == 2      # bounded by _STREAM_RESUME_MAX
+    assert client.closed
+
+
 async def test_passthrough_gives_up_after_max_resume_attempts(monkeypatch):
     """A persistently failing upstream must NOT loop forever or raise into the
     ASGI layer — it resumes up to the bounded budget, then ends quietly with

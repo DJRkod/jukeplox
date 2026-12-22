@@ -206,9 +206,12 @@ def _stream_passthrough(
         sent = 0
         attempts = 0
 
-        async def _reopen() -> bool:
-            """Re-open the upstream from the next needed byte. Returns False if
-            the reconnect request itself fails (caller ends the stream)."""
+        async def _reopen() -> int | None:
+            """Re-open the upstream from the next needed byte. Returns the
+            upstream status, or None if the reconnect request itself fails.
+            Only a 206 carries the requested slice: a 503 body is an error
+            page and a 200 means the source ignored Range and restarted from
+            byte zero, so neither is forwarded."""
             nonlocal resp, attempts
             attempts += 1
             resume_at = base_off + sent
@@ -227,10 +230,33 @@ def _stream_passthrough(
             except Exception as exc:
                 _log.warning("stream proxy: resume request failed at byte %d: %r",
                              resume_at, exc)
-                return False
+                return None
             if on_status is not None:
                 on_status(resp.status_code)
-            return True
+            if resp.status_code != 206:
+                _log.warning(
+                    "stream proxy: resume got HTTP %d (not 206) at byte %d; "
+                    "discarding its body and retrying", resp.status_code,
+                    resume_at)
+                try:
+                    await resp.aclose()
+                except Exception:
+                    pass
+            return resp.status_code
+
+        async def _resume() -> bool:
+            """Re-open until a 206 arrives. False when the budget is spent or
+            the reconnect request itself failed: the caller ends the stream."""
+            while attempts < _STREAM_RESUME_MAX:
+                status = await _reopen()
+                if status is None:
+                    return False
+                if status == 206:
+                    return True
+            _log.warning(
+                "stream proxy: upstream truncated at %d/%d bytes; giving "
+                "up after %d resume attempt(s)", sent, total, attempts)
+            return False
 
         try:
             while True:
@@ -264,12 +290,7 @@ def _stream_passthrough(
                     return
                 # Known length but short (dropped, or a clean-but-early close):
                 # resume from where we stopped, subject to the reconnect budget.
-                if attempts >= _STREAM_RESUME_MAX:
-                    _log.warning(
-                        "stream proxy: upstream truncated at %d/%d bytes; giving "
-                        "up after %d resume attempt(s)", sent, total, attempts)
-                    return
-                if not await _reopen():
+                if not await _resume():
                     return
         finally:
             try:
