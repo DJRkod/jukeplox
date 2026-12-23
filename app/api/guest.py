@@ -442,6 +442,7 @@ async def get_appearance():
         # dim start/switch when off — COSMETIC; the server routes are the
         # enforcement. Default off. U8 adds the Setup checkbox that writes it.
         "guest_radio_control": await database.get_guest_radio_control(),
+        "guest_bulk_add": await database.get_guest_bulk_add(),
         "browse_facets": await database.get_browse_facets(),
         # Rating display style (2026-06-27): the shared appearance engine reads
         # this once on load and sets :root[data-rating-style]; CSS in rail.css
@@ -2305,6 +2306,84 @@ async def append_to_queue(body: QueueAppendRequest):
             "tracks_filtered": tracks_filtered,
             "entries": [{"track_id": it.track_id, "added_at": it.added_at}
                         for it in items]}
+
+
+# ── Playlist bulk add: POST /api/queue/batch ──────────────────────────────────
+
+
+class QueueBatchRequest(BaseModel):
+    track_ids: list[str] = Field(..., min_length=1, max_length=1000)
+    owner_token: str | None = Field(default=None, max_length=128)
+
+
+async def _batch_queue_add(track_ids: list[str], owner_token: str | None,
+                           *, bypass_lock: bool) -> dict:
+    """Shared body of the guest and admin batch routes (same posture as the
+    album branch's shared helpers: one policy, two entry points)."""
+    client = await state.get_plex_client()
+    if not client:
+        raise HTTPException(status_code=503, detail="No media source configured")
+    q = state.queue_engine
+    for tid in track_ids:
+        validate_plex_id(tid)
+
+    ordered = list(dict.fromkeys(t for t in track_ids if t))
+
+    # Decide what can land BEFORE resolving anything: the output-lock gate
+    # (one bulk holds read, the same gate the album add uses) and the room
+    # left under the cap. Resolving a track costs several statements, so
+    # ids that are already queued, unplayable, or past the room are never
+    # resolved; append_up_to re-checks the room under the lock.
+    from app.queue import engine as _engine
+    candidates = [t for t in ordered if not q.is_duplicate(t)]
+    skipped_queued = len(ordered) - len(candidates)
+    playable = await _plex_playable_ids(candidates)
+    if playable is not None:
+        kept = [t for t in candidates if t in playable]
+        tracks_filtered = len(candidates) - len(kept)
+        if candidates and not kept:
+            raise HTTPException(status_code=409, detail="output_source_lock")
+        candidates = kept
+    else:
+        tracks_filtered = 0
+    room = max(0, _engine._MAX_QUEUE_DEPTH - len(q.queue))
+
+    skipped_missing = 0
+    skipped_full = 0
+    tracks = []
+    catalog = await _catalog_active()
+    for tid in candidates:
+        if len(tracks) >= room:
+            skipped_full += 1
+            continue
+        try:
+            track = await (_catalog_track(tid) if catalog else client.get_track(tid))
+            await _attach_holds(track)
+        except (KeyError, HTTPException):
+            skipped_missing += 1
+            continue
+        tracks.append(track)
+
+    try:
+        items, skipped_late = await q.append_up_to(
+            tracks, bypass_lock=bypass_lock, owner_token=owner_token)
+    except QueueLockError:
+        raise HTTPException(status_code=423, detail="queue_locked")
+    return {"ok": True, "tracks_added": len(items),
+            "skipped_queued": skipped_queued,
+            "skipped_missing": skipped_missing,
+            "tracks_filtered": tracks_filtered,
+            "skipped_full": skipped_full + skipped_late,
+            "entries": [{"track_id": it.track_id, "added_at": it.added_at}
+                        for it in items]}
+
+
+@router.post("/api/queue/batch")
+async def append_batch_to_queue(body: QueueBatchRequest, request: Request):
+    from app import database
+    if not await database.get_guest_bulk_add() and not await _viewer_is_admin(request):
+        raise HTTPException(status_code=403, detail="bulk_add_disabled")
+    return await _batch_queue_add(body.track_ids, body.owner_token, bypass_lock=False)
 
 
 # ── Surprise Me (2026-06-17 plan U4) ─────────────────────────────────────────

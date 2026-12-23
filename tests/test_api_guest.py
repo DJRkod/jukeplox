@@ -320,6 +320,27 @@ def test_appearance_reflects_stored_visibility_and_facets(mock_deps):
     assert body["browse_facets"]["genre"] is True       # others unaffected
 
 
+def test_appearance_guest_bulk_add_default_off(mock_deps):
+    """The Playlist tab's guest bulk-add permission defaults OFF on the public
+    appearance payload the shared browse module reads."""
+    with patch("app.database.get_setting", AsyncMock(return_value=None)):
+        from app.main import app
+        c = TestClient(app, raise_server_exceptions=True)
+        resp = c.get("/api/appearance")
+    assert resp.json()["guest_bulk_add"] is False
+
+
+def test_appearance_reflects_stored_guest_bulk_add(mock_deps):
+    """An admin-saved "1" surfaces as true so the guest page shows the button."""
+    async def fake_get(key, default=None):
+        return "1" if key == "guest_bulk_add" else default
+    with patch("app.database.get_setting", AsyncMock(side_effect=fake_get)):
+        from app.main import app
+        c = TestClient(app, raise_server_exceptions=True)
+        resp = c.get("/api/appearance")
+    assert resp.json()["guest_bulk_add"] is True
+
+
 def test_appearance_rating_style_default_stars(mock_deps):
     """Rating display style (2026-06-27 plan R4): /api/appearance defaults to
     stars on a fresh install."""
@@ -2606,6 +2627,202 @@ async def test_append_album_locked_returns_423(client, mock_deps):
     assert resp.status_code == 423
 
 
+# ── Playlist bulk add: POST /api/queue/batch ──────────────────────────────────
+# The Search Playlist tab's "Add all available" posts the ordered catalog ids
+# of every exact and probable row. The guest route is gated by the admin's
+# guest_bulk_add setting (default off); the server de-duplicates, skips rows
+# already queued, withholds rows the output lock cannot play, fills the queue
+# to its cap and returns per-entry receipts.
+
+def _wire_batch_tracks(plex, ids, missing=()):
+    async def get_track(tid):
+        if tid in missing:
+            raise KeyError(tid)
+        return make_track(tid)
+    plex.get_track = AsyncMock(side_effect=get_track)
+
+
+def _bulk_on():
+    return patch("app.database.get_guest_bulk_add", AsyncMock(return_value=True))
+
+
+async def test_batch_add_skips_already_queued_and_keeps_order(client, mock_deps):
+    """Nine ids with two already queued: seven appended in playlist order."""
+    qe, plex = mock_deps
+    ids = [f"t{i}" for i in range(9)]
+    _wire_batch_tracks(plex, ids)
+    await qe.append(make_track("t2"))
+    await qe.append(make_track("t5"))
+    with _bulk_on():
+        resp = client.post("/api/queue/batch", json={"track_ids": ids})
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["tracks_added"] == 7
+    assert data["skipped_queued"] == 2
+    assert data["tracks_filtered"] == 0 and data["skipped_full"] == 0
+    assert [e["track_id"] for e in data["entries"]] == ["t0", "t1", "t3", "t4", "t6", "t7", "t8"]
+    assert [i.track_id for i in qe.queue] == ["t2", "t5", "t0", "t1", "t3", "t4", "t6", "t7", "t8"]
+
+
+async def test_batch_add_refused_when_setting_off(client, mock_deps):
+    """Setting off (the default): 403 with a reason the page can name, and the
+    queue is untouched."""
+    qe, plex = mock_deps
+    _wire_batch_tracks(plex, ["t0", "t1"])
+    resp = client.post("/api/queue/batch", json={"track_ids": ["t0", "t1"]})
+    assert resp.status_code == 403
+    assert resp.json()["detail"] == "bulk_add_disabled"
+    assert qe.queue == []
+
+
+async def test_batch_add_fills_to_cap_and_reports_full(client, mock_deps, monkeypatch):
+    """Queue with room for five of nine: five appended in order, four reported
+    as skipped because the queue is full, status 200 not 423."""
+    import app.queue.engine as eng
+    monkeypatch.setattr(eng, "_MAX_QUEUE_DEPTH", 14)
+    qe, plex = mock_deps
+    for i in range(9):
+        await qe.append(make_track(f"pre{i}"))
+    ids = [f"t{i}" for i in range(9)]
+    _wire_batch_tracks(plex, ids)
+    with _bulk_on():
+        resp = client.post("/api/queue/batch", json={"track_ids": ids})
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["tracks_added"] == 5 and data["skipped_full"] == 4
+    assert [e["track_id"] for e in data["entries"]] == ["t0", "t1", "t2", "t3", "t4"]
+    assert len(qe.queue) == 14
+
+
+async def test_batch_add_withholds_rows_the_output_lock_cannot_play(client, mock_deps):
+    """Output locked to Plex with three of nine rows not Plex-held: six queued,
+    three reported as filtered."""
+    qe, plex = mock_deps
+    ids = [f"t{i}" for i in range(9)]
+    _wire_batch_tracks(plex, ids)
+    playable = {"t0", "t1", "t2", "t3", "t4", "t5"}
+    with _bulk_on(), \
+         patch("app.api.guest._plex_playable_ids", AsyncMock(return_value=playable)):
+        resp = client.post("/api/queue/batch", json={"track_ids": ids})
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["tracks_added"] == 6 and data["tracks_filtered"] == 3
+    assert [i.track_id for i in qe.queue] == ["t0", "t1", "t2", "t3", "t4", "t5"]
+
+
+async def test_batch_add_skips_stale_ids_and_batch_duplicates(client, mock_deps):
+    """An id that no longer resolves is skipped (not a 500) and an id repeated
+    within the batch appends once."""
+    qe, plex = mock_deps
+    _wire_batch_tracks(plex, ["t0", "t1", "gone"], missing={"gone"})
+    with _bulk_on():
+        resp = client.post("/api/queue/batch", json={"track_ids": ["t0", "gone", "t1", "t0"]})
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["tracks_added"] == 2 and data["skipped_missing"] == 1
+    assert [i.track_id for i in qe.queue] == ["t0", "t1"]
+
+
+async def test_batch_add_locked_returns_423_and_adds_nothing(client, mock_deps):
+    qe, plex = mock_deps
+    _wire_batch_tracks(plex, ["t0"])
+    await qe.lock()
+    with _bulk_on():
+        resp = client.post("/api/queue/batch", json={"track_ids": ["t0"]})
+    assert resp.status_code == 423
+    assert qe.queue == []
+
+
+async def test_batch_add_stamps_owner_token_on_every_entry(client, mock_deps):
+    """The browser mints the token before the request so it can still remove
+    its own rows if the response is lost; every appended item carries it."""
+    qe, plex = mock_deps
+    _wire_batch_tracks(plex, ["t0", "t1"])
+    with _bulk_on():
+        resp = client.post("/api/queue/batch",
+                           json={"track_ids": ["t0", "t1"], "owner_token": "tok-9"})
+    assert resp.status_code == 200
+    assert len(resp.json()["entries"]) == 2
+    assert [i.owner_token for i in qe.queue] == ["tok-9", "tok-9"]
+
+
+async def test_batch_add_all_already_queued_adds_nothing_with_200(client, mock_deps):
+    qe, plex = mock_deps
+    _wire_batch_tracks(plex, ["t0"])
+    await qe.append(make_track("t0"))
+    with _bulk_on():
+        resp = client.post("/api/queue/batch", json={"track_ids": ["t0"]})
+    assert resp.status_code == 200
+    assert resp.json()["tracks_added"] == 0 and resp.json()["skipped_queued"] == 1
+
+
+async def test_batch_add_allowed_for_admin_viewer_when_setting_off(client, mock_deps):
+    """An admin session on the guest page passes the guest_bulk_add gate but
+    still honours the guest lock (the guest route never bypasses it)."""
+    qe, plex = mock_deps
+    _wire_batch_tracks(plex, ["t0", "t1", "t2", "t3"])
+    with patch("app.api.guest._viewer_is_admin", AsyncMock(return_value=True)):
+        resp = client.post("/api/queue/batch", json={"track_ids": ["t0", "t1"]})
+        assert resp.status_code == 200
+        assert resp.json()["tracks_added"] == 2
+        await qe.lock()
+        locked = client.post("/api/queue/batch", json={"track_ids": ["t2", "t3"]})
+    assert locked.status_code == 423
+    assert [i.track_id for i in qe.queue] == ["t0", "t1"]
+
+
+async def test_batch_add_resolves_catalog_identities_and_skips_a_stale_one(client, mock_deps):
+    """Production runs with the catalog active: ids are catalog identities
+    resolved through the store, and a stale one (404) is skipped, not fatal."""
+    qe, plex = mock_deps
+    from fastapi import HTTPException
+    async def fake_catalog_track(tid):
+        if tid == "gone":
+            raise HTTPException(status_code=404, detail="Track not found")
+        return make_track(tid)
+    with _bulk_on(), \
+         patch("app.api.guest._catalog_active", AsyncMock(return_value=True)), \
+         patch("app.api.guest._catalog_track", AsyncMock(side_effect=fake_catalog_track)):
+        resp = client.post("/api/queue/batch", json={"track_ids": ["c0", "gone", "c1"]})
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["tracks_added"] == 2 and data["skipped_missing"] == 1
+    assert [i.track_id for i in qe.queue] == ["c0", "c1"]
+    plex.get_track.assert_not_called()
+
+
+async def test_batch_add_all_rows_withheld_by_output_lock_is_409(client, mock_deps):
+    qe, plex = mock_deps
+    _wire_batch_tracks(plex, ["t0", "t1"])
+    with _bulk_on(), \
+         patch("app.api.guest._plex_playable_ids", AsyncMock(return_value=set())):
+        resp = client.post("/api/queue/batch", json={"track_ids": ["t0", "t1"]})
+    assert resp.status_code == 409
+    assert resp.json()["detail"] == "output_source_lock"
+    assert qe.queue == []
+
+
+async def test_batch_add_does_not_resolve_ids_past_the_room(client, mock_deps, monkeypatch):
+    """Ids beyond the queue's room are never resolved: a near-full queue does
+    not pay for a long playlist."""
+    import app.queue.engine as eng
+    monkeypatch.setattr(eng, "_MAX_QUEUE_DEPTH", 3)
+    qe, plex = mock_deps
+    await qe.append(make_track("pre"))
+    _wire_batch_tracks(plex, [f"t{i}" for i in range(6)])
+    with _bulk_on():
+        resp = client.post("/api/queue/batch", json={"track_ids": [f"t{i}" for i in range(6)]})
+    assert resp.status_code == 200
+    assert resp.json()["tracks_added"] == 2 and resp.json()["skipped_full"] == 4
+    assert plex.get_track.await_count == 2
+
+
+async def test_batch_add_rejects_empty_and_oversize_lists(client, mock_deps):
+    assert client.post("/api/queue/batch", json={"track_ids": []}).status_code == 422
+    too_many = [f"t{i}" for i in range(1001)]
+    assert client.post("/api/queue/batch", json={"track_ids": too_many}).status_code == 422
+
+
 async def test_append_no_id_returns_400(client, mock_deps):
     resp = client.post("/api/queue", json={})
     assert resp.status_code == 400
@@ -3947,6 +4164,7 @@ def test_appearance_fresh_install_defaults(client, mock_deps):
                            "rail_artist_threshold": 2, "rail_album_threshold": 2,
                            "ratings_visible_to_guests": False, "tags_visible_to_guests": False,
                            "guest_radio_control": False,
+                           "guest_bulk_add": False,
                            # radio defaults OFF (opt-in, 2026-08-12 11fd1e7):
                            # hidden from guests until an admin enables it.
                            "browse_facets": {"genre": True, "years": True, "mostplayed": True,
@@ -3969,6 +4187,7 @@ def test_appearance_density_maps_to_waveform(client, mock_deps):
                     "rail_artist_threshold": 2, "rail_album_threshold": 2,
                     "ratings_visible_to_guests": False, "tags_visible_to_guests": False,
                     "guest_radio_control": False,
+                    "guest_bulk_add": False,
                     "browse_facets": {"genre": True, "years": True, "mostplayed": True,
                                       "recentlyadded": True, "highestrated": True,
                                       "radio": False},
@@ -3988,6 +4207,7 @@ def test_appearance_garbage_values_fall_back(client, mock_deps):
                     "rail_artist_threshold": 2, "rail_album_threshold": 2,
                     "ratings_visible_to_guests": False, "tags_visible_to_guests": False,
                     "guest_radio_control": False,
+                    "guest_bulk_add": False,
                     "browse_facets": {"genre": True, "years": True, "mostplayed": True,
                                       "recentlyadded": True, "highestrated": True,
                                       "radio": False},

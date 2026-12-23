@@ -1662,6 +1662,7 @@
         _applyQueuedEmber(targetRow);
         _playQueueMorph(targetRow);
         _announceQueue(alreadyWarn ? 'Already in queue' : 'Added to queue');
+        _playlistRedecorateBulk();
       } else {
         // No visible row to animate (e.g. queued from a context without the row
         // on screen) — fall back to the toast, and light any matching rows.
@@ -2071,6 +2072,7 @@
   function _redecorateQueued() {
     document.querySelectorAll('.list-item.track-row[data-track-id]')
       .forEach(row => _applyQueuedEmber(row));
+    _playlistRedecorateBulk();
   }
 
   // In-place "Spark Sweep" on the tapper's own row. Reduced-motion → skip the
@@ -2625,7 +2627,8 @@
 
   function _restoreSearchView() {
     _albumTracksGen++; _artistAlbumsGen++;
-    if (lastSearchData) renderSearchResults(lastSearchData);
+    if (searchFilter === 'playlist') renderPlaylistTab();
+    else if (lastSearchData) renderSearchResults(lastSearchData);
     else document.getElementById('search-results').innerHTML = '';
     _restoreScroll('search-results', 'search');
   }
@@ -2638,7 +2641,9 @@
     searchFilter = returnFilter;
     document.querySelectorAll('.filter-tab').forEach(t =>
       t.classList.toggle('active', t.dataset.filter === searchFilter));
-    if (lastSearchData) renderSearchResults(lastSearchData);
+    _syncFilterTabAria();
+    if (searchFilter === 'playlist') renderPlaylistTab();
+    else if (lastSearchData) renderSearchResults(lastSearchData);
     else document.getElementById('search-results').innerHTML = '';
     _restoreScroll('search-results', 'search');
   }
@@ -4112,6 +4117,420 @@
   const BROAD_MAX_PAGES = 25;
   let _broad = null;
 
+  // ── Playlist tab (Search filter) ──────────────────────────────────────────
+  // A guest's exported Spotify playlist, shown in its own order with every
+  // entry classified against the library: exact rows are ordinary track rows,
+  // probable rows carry a small marker, unavailable rows stay in place dimmed
+  // and inert. Playlists live only in this browser (localStorage); the raw
+  // entries are stored and re-matched on every open so availability reflects
+  // the library as it is now. The server never contacts Spotify: a pasted
+  // link is recognised here only, to explain how to export.
+  const _PL_KEY = 'jukeplox.playlists';
+  const _PL_SHOWN_KEY = 'jukeplox.playlists.shown';
+  const _PL_CAP = 10;
+  // Spotify playlist links the search box recognises: open.spotify.com with an
+  // optional locale segment, the spotify: URI, and spotify.link short links.
+  // Album/track/artist URLs fall through to an ordinary search.
+  const _PL_URL_RE = /^(?:https?:\/\/open\.spotify\.com\/(?:intl-[a-z]{2}(?:-[a-z]{2})?\/)?playlist\/[A-Za-z0-9]{22}(?:[?#].*)?|spotify:playlist:[A-Za-z0-9]{22}|https?:\/\/spotify\.link\/[A-Za-z0-9]+(?:[?#].*)?)$/i;
+  const _PL_GUIDE = 'That\u2019s a Spotify link. Jukeplox can\u2019t read links \u2014 '
+    + 'upload an export of the playlist instead.';
+  let _plGen = 0;
+  let _plPrevFilter = 'all';
+  let _plLoading = new Map();
+  let _plRows = null;
+  let _plSummaryEl = null;
+  let _plShowGuide = false;
+  let _plAddAllBusy = false;      // a bulk add is in flight; rebuilt buttons stay disabled
+  let _plJustAdded = 0;           // count from the last bulk add, shown until the next render
+  let _nowPlayingId = null;       // the current track is not "available" to add again
+
+  const _playlistStore = {
+    load() {
+      try { const v = JSON.parse(localStorage.getItem(_PL_KEY)); return Array.isArray(v) ? v : []; }
+      catch { return []; }
+    },
+    _write(list) {
+      try { localStorage.setItem(_PL_KEY, JSON.stringify(list)); }
+      catch { /* private mode / quota: this device simply forgets on reload */ }
+    },
+    keyFor(name) { return (name || '').trim().toLowerCase().replace(/\s+/g, ' ') || 'playlist'; },
+    // A playlist with the same normalised name replaces the earlier copy; the
+    // ten most recent are kept and the oldest evicted.
+    save(name, entries, truncated) {
+      const key = this.keyFor(name);
+      const list = this.load().filter(p => p.key !== key);
+      list.unshift({ key, name, loaded_at: Date.now(), truncated: !!truncated, entries });
+      this._write(list.slice(0, _PL_CAP));
+      return key;
+    },
+    shown() { try { return localStorage.getItem(_PL_SHOWN_KEY) || ''; } catch { return ''; } },
+    setShown(key) { try { localStorage.setItem(_PL_SHOWN_KEY, key); } catch { /* as above */ } },
+    // The loaded lists plus which one is shown: the remembered key when it
+    // still exists, else the most recently loaded.
+    resolve() {
+      const lists = this.load();
+      let shownKey = this.shown();
+      if (!lists.some(p => p.key === shownKey)) shownKey = lists.length ? lists[0].key : '';
+      return { lists, shownKey, shown: lists.find(p => p.key === shownKey) || null };
+    },
+  };
+
+  function _plBulkAllowed() {
+    return _config.authMode === 'admin' || !!_config.guestBulkAdd;
+  }
+
+  async function renderPlaylistTab() {
+    const gen = ++_plGen;
+    _plJustAdded = 0;
+    _searchRenderGen++;
+    if (_searchStyleView) _searchStyleView.cancel();
+    _cancelTagDrill();
+    _teardownBroadTier();
+    const el = document.getElementById('search-results');
+    if (!el) return;
+    el.innerHTML = '';
+    _plRows = null;
+    _plSummaryEl = null;
+
+    const { lists, shownKey, shown } = _playlistStore.resolve();
+
+    if (lists.length || _plLoading.size) el.appendChild(_plPickerRow(lists, shownKey));
+    const card = _plIntakeCard(!lists.length || _plShowGuide);
+    if (_plShowGuide) { _plApplyLinkGuide(card); _plShowGuide = false; }
+    el.appendChild(card);
+    const addBtn = el.querySelector('.pl-add');
+    if (addBtn) addBtn.setAttribute('aria-expanded', card.hidden ? 'false' : 'true');
+
+    const summary = document.createElement('div');
+    summary.className = 'pl-summary';
+    summary.innerHTML = '<span class="pl-count"></span><span class="pl-bulk-slot"></span>';
+    el.appendChild(summary);
+    const host = document.createElement('div');
+    host.className = 'pl-rows';
+    el.appendChild(host);
+    if (!shown) return;
+
+    host.innerHTML = '<div class="loading">Matching against the library…</div>';
+    let rows = null;
+    try {
+      const npReq = _api('GET', '/api/now-playing').catch(() => [0, null]);
+      const [status, body] = await _api('POST', '/api/playlist/match', { entries: shown.entries });
+      if (status === 200 && body && Array.isArray(body.rows)) rows = body.rows;
+      const np = await npReq;
+      if (np && np[0] === 200 && np[1]) _nowPlayingId = np[1].track_id || null;
+    } catch (_) { rows = null; }
+    if (gen !== _plGen) return;
+    host.innerHTML = '';
+    if (!rows) {
+      const err = document.createElement('div');
+      err.className = 'loading';
+      err.textContent = 'Can’t reach the jukebox right now. ';
+      const retry = document.createElement('button');
+      retry.type = 'button';
+      retry.className = 'pl-retry';
+      retry.textContent = 'Retry';
+      retry.addEventListener('click', () => renderPlaylistTab());
+      err.appendChild(retry);
+      host.appendChild(err);
+      return;
+    }
+    _plRows = rows;
+    _plSummaryEl = summary;
+    const available = rows.filter(r => r.track_id).length;
+    summary.querySelector('.pl-count').innerHTML =
+      `<b>${available} of ${rows.length}</b> in the library`
+      + (shown.truncated ? '<span class="pl-cut">Cut at the first 1,000 tracks — upload a shorter export for the rest.</span>' : '');
+    _playlistRedecorateBulk();
+    const frag = document.createDocumentFragment();
+    rows.forEach(r => frag.appendChild(_playlistRow(r)));
+    host.appendChild(frag);
+  }
+
+  function _plPickerRow(lists, shownKey) {
+    const opts = lists.map(p => [p.key, p.name]);
+    _plLoading.forEach((name, key) => opts.push([key, name + ' …', true]));
+    const shownName = (lists.find(p => p.key === shownKey) || {}).name || '';
+    const row = createSortControl({
+      id: 'pl-picker', label: 'Playlist:', ariaLabel: 'Playlist: ' + shownName,
+      options: opts, value: shownKey,
+      onChange: (k) => { _playlistStore.setShown(k); renderPlaylistTab(); },
+    });
+    row.classList.add('pl-picker');
+    const add = document.createElement('button');
+    add.type = 'button';
+    add.className = 'pl-add';
+    add.innerHTML = '<span aria-hidden="true">＋</span> Load';
+    add.title = 'Load another playlist';
+    add.setAttribute('aria-expanded', 'false');
+    add.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const card = document.querySelector('#search-results .pl-intake');
+      if (!card) return;
+      card.hidden = !card.hidden;
+      add.setAttribute('aria-expanded', card.hidden ? 'false' : 'true');
+      if (!card.hidden) { const f = card.querySelector('input[type=file]'); if (f) f.focus(); }
+    });
+    row.appendChild(add);
+    return row;
+  }
+
+  function _plRefreshPicker() {
+    const el = document.getElementById('search-results');
+    if (!el || searchFilter !== 'playlist') return;
+    const { lists, shownKey } = _playlistStore.resolve();
+    const old = el.querySelector('.pl-picker');
+    if (!lists.length && !_plLoading.size) { if (old) old.remove(); return; }
+    const fresh = _plPickerRow(lists, shownKey);
+    if (old) old.replaceWith(fresh); else el.prepend(fresh);
+  }
+
+  function _plIntakeCard(open) {
+    const card = document.createElement('div');
+    card.className = 'pl-intake';
+    card.hidden = !open;
+    card.innerHTML = '<div class="pl-intake-title">Load a Spotify playlist</div>'
+      + '<p class="pl-guide pl-lead">Upload a playlist export to see which of its tracks are here, in order, ready to queue. '
+      + 'It stays on this device; Jukeplox never contacts Spotify.</p>'
+      + '<label class="pl-file"><input type="file" accept=".csv,.json,text/csv,application/json">'
+      + '<span class="pl-file-btn">Load playlist file</span></label>'
+      + '<details class="pl-how"><summary>How do I get an export?</summary>'
+      + '<p class="pl-guide"><b>Exportify</b> (exportify.net) on your phone: sign in, pick the playlist, tap Export, then upload the CSV here.</p>'
+      + '<p class="pl-guide"><b>Spotify’s data download</b> (Account → Privacy → Download your data) arrives by email in a few days; upload its Playlist1.json.</p>'
+      + '</details>'
+      + '<div class="pl-msg" role="status" aria-live="polite"></div>'
+      + '<div class="pl-chooser" hidden></div>';
+    const input = card.querySelector('input[type=file]');
+    input.addEventListener('change', () => {
+      const f = input.files && input.files[0];
+      if (f) _plImportFile(f, card);
+      input.value = '';
+    });
+    return card;
+  }
+
+  async function _plImportFile(file, card) {
+    const msg = card.querySelector('.pl-msg');
+    msg.classList.remove('pl-msg-err');
+    msg.textContent = `Reading ${file.name}…`;
+    const chooser = card.querySelector('.pl-chooser');
+    chooser.hidden = true; chooser.innerHTML = '';
+    const loadKey = 'loading:' + file.name;
+    _plLoading.set(loadKey, file.name);
+    _plRefreshPicker();
+    let status = 0, body = null;
+    try {
+      const fd = new FormData();
+      fd.append('file', file, file.name);
+      const resp = await fetch('/api/playlist/import', { method: 'POST', body: fd });
+      status = resp.status;
+      try { body = await resp.json(); } catch (_) { body = null; }
+    } catch (_) { status = 0; body = null; }
+    _plLoading.delete(loadKey);
+    _plRefreshPicker();
+    if (status !== 200 || !body || !Array.isArray(body.playlists) || !body.playlists.length) {
+      const d = body && body.detail;
+      msg.classList.add('pl-msg-err');
+      if (d && d.message) msg.textContent = d.message;
+      else if (status === 413) msg.textContent = 'That file is larger than the 2 MiB limit for a playlist export.';
+      else if (status === 0) msg.textContent = 'Couldn’t reach the jukebox. Check the connection and try again.';
+      else msg.textContent = 'Couldn’t read that file. Use an Exportify-style CSV or Spotify’s data-download JSON.';
+      const how = card.querySelector('.pl-how');
+      if (how) how.open = true;
+      msg.tabIndex = -1;
+      msg.focus();
+      return;
+    }
+    msg.textContent = '';
+    if (body.playlists.length > 1) { _plShowChooser(card, body.playlists); return; }
+    _plLoadParsed(body.playlists[0]);
+  }
+
+  function _plLoadParsed(p) {
+    const entries = (p.entries || []).map(e => ({
+      title: e.title, artist: e.artist, artists: e.artists || [],
+      primary_artist: e.primary_artist, album: e.album, duration_ms: e.duration_ms,
+    }));
+    const replacing = _playlistStore.load().some(x => x.key === _playlistStore.keyFor(p.name));
+    const key = _playlistStore.save(p.name, entries, p.truncated);
+    if (replacing && _config.toast) _config.toast(`Replaced the earlier “${p.name}”`);
+    _playlistStore.setShown(key);
+    // Stored either way; painted only if the guest is still on the tab.
+    if (searchFilter === 'playlist') renderPlaylistTab();
+  }
+
+  function _plShowChooser(card, lists) {
+    const ch = card.querySelector('.pl-chooser');
+    ch.hidden = false;
+    ch.innerHTML = '<div class="pl-chooser-title">This file holds several playlists. Pick one to load:</div>';
+    lists.forEach(p => {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'pl-choice';
+      const n = (p.entries || []).length;
+      b.innerHTML = `<span>${_esc(p.name)}</span><small>${n} track${n === 1 ? '' : 's'}</small>`;
+      b.addEventListener('click', () => _plLoadParsed(p));
+      ch.appendChild(b);
+    });
+    const cancel = document.createElement('button');
+    cancel.type = 'button';
+    cancel.className = 'pl-cancel';
+    cancel.textContent = 'Cancel';
+    cancel.addEventListener('click', () => { ch.hidden = true; ch.innerHTML = ''; });
+    ch.appendChild(cancel);
+  }
+
+  // Exact and probable rows are ordinary track rows (tap queues, kebab
+  // navigates); the probable marker and the "in playlist as" line are added
+  // after the row is built, the way Most Played prepends its count.
+  function _playlistRow(r) {
+    if (r.state === 'unavailable' || !r.track_id) return _playlistUnavailableRow(r);
+    const track = {
+      track_id: r.track_id, id: r.track_id, title: r.title, artist: r.artist,
+      album: r.album, duration_ms: r.duration_ms, plex_held: r.plex_held,
+    };
+    const row = makeTrackRow(track, { playlist: true });
+    row.classList.add(r.state === 'probable' ? 'pl-probable' : 'pl-exact');
+    if (r.state === 'probable') {
+      const info = row.querySelector('.list-info');
+      const pill = document.createElement('span');
+      pill.className = 'pl-pill';
+      pill.textContent = 'probable';
+      pill.setAttribute('aria-label', 'probable match');
+      pill.title = 'Closest match in the library; this version will play';
+      (info.querySelector('.list-title') || info).appendChild(pill);
+      const differs = (r.entry_title && r.entry_title !== r.title)
+        || (r.entry_artist && r.entry_artist !== r.artist);
+      if (differs) {
+        const from = document.createElement('div');
+        from.className = 'pl-from';
+        const sameArtist = !r.entry_artist || r.entry_artist === r.artist;
+        const et = r.entry_title || '', ct = r.title || '';
+        const extends_ = ct && et.toLowerCase().startsWith(ct.toLowerCase());
+        const rest = extends_ ? et.slice(ct.length).replace(/^[\s\-\u2013\u2014:(\[]+/, '').replace(/[)\]]+$/, '') : '';
+        from.textContent = (extends_ && rest ? 'Playlist version: ' + rest : 'In playlist as: ' + et)
+          + (sameArtist ? '' : ' · ' + r.entry_artist);
+        info.appendChild(from);
+      }
+    }
+    return row;
+  }
+
+  // Unavailable: stays in position, readable, dimmed, no track id, no click
+  // handler, a plain "Not in library" label where the kebab sits. Carries
+  // aria-disabled so assistive tech knows it will not queue.
+  function _playlistUnavailableRow(r) {
+    const row = document.createElement('div');
+    row.className = 'list-item track-row pl-unavailable';
+    row.setAttribute('aria-disabled', 'true');
+    const dur = r.duration_ms ? _formatDuration(r.duration_ms) : '';
+    const title = r.entry_title || r.title || 'Untitled';
+    const artist = r.entry_artist || r.artist || 'Unknown artist';
+    row.innerHTML = `<div class="list-info"><div class="list-title">${_esc(title)}</div>`
+      + `<div class="list-sub">${_esc(artist)}${r.album ? ' — ' + _esc(r.album) : ''}${dur ? ' · ' + dur : ''}</div></div>`
+      + '<span class="pl-na">Not in library</span>';
+    return row;
+  }
+
+  function _playlistRedecorateBulk() {
+    if (!_plSummaryEl || !_plRows) return;
+    const slot = _plSummaryEl.querySelector('.pl-bulk-slot');
+    if (!slot) return;
+    slot.innerHTML = '';
+    if (!_plBulkAllowed()) return;
+    // Distinct tracks (two playlist rows can resolve to one track), minus what
+    // is queued or playing right now.
+    const playable = [...new Set(_plRows.filter(r => r.track_id && !_plexLocked(r)).map(r => r.track_id))];
+    const pending = playable.filter(id => !_queuedIds.has(id) && id !== _nowPlayingId);
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'pl-addall';
+    if (!playable.length) { btn.textContent = 'Nothing to add'; btn.disabled = true; }
+    else if (!pending.length) { btn.textContent = _plJustAdded ? `✓ Added ${_plJustAdded}` : 'All queued'; btn.disabled = true; }
+    else { btn.textContent = pending.length === 1 ? 'Add the 1 available' : `Add all ${pending.length} available`; btn.disabled = _plAddAllBusy; }
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      _playlistAddAll(btn, pending);
+    });
+    slot.appendChild(btn);
+  }
+
+  async function _playlistAddAll(btn, ids) {
+    if (_plAddAllBusy || btn.disabled || !ids.length) return;
+    if (_config.isLocked && _config.isLocked()) { _config.toast('Queuing is paused by the host'); return; }
+    _plAddAllBusy = true;
+    btn.disabled = true;
+    const endpoint = _config.authMode === 'admin' ? '/admin/queue/batch' : '/api/queue/batch';
+    // Ownership token reserved and persisted by the page BEFORE the request
+    // (the Surprise Me contract), so rows from a batch whose response is
+    // lost stay removable. Admin passes no reserver and sends none.
+    const body = { track_ids: ids };
+    const token = _config.reserveOwnerToken ? _config.reserveOwnerToken() : null;
+    if (token) body.owner_token = token;
+    let status = 0, data = null;
+    try { [status, data] = await _api('POST', endpoint, body); }
+    catch (_) { status = 0; data = null; }
+    finally { _plAddAllBusy = false; }
+    if (status === 423) _config.toast('Queuing is paused by the host');
+    else if (status === 403 && data && data.detail === 'bulk_add_disabled') {
+      _config.toast('The host turned off Add all');
+      _config.guestBulkAdd = false;
+    }
+    else if (status === 409 && data && data.detail === 'output_source_lock') _config.toast(_SOURCE_LOCK_MSG);
+    else if (status === 200 && data) {
+      const entries = data.entries || [];
+      entries.forEach(en => { if (en.track_id) _queuedIds.add(en.track_id); });
+      _plJustAdded = data.tracks_added || 0;
+      _redecorateQueued();
+      const parts = [`Added ${data.tracks_added} of ${ids.length}`];
+      if (data.skipped_full) parts.push('the queue is full');
+      if (data.tracks_filtered) parts.push(`${data.tracks_filtered} unavailable on this output`);
+      _config.toast(parts.join(' — '));
+      _announceQueue(`Added ${data.tracks_added} track${data.tracks_added === 1 ? '' : 's'} to the queue`);
+      if (entries.length && _config.onQueued) _config.onQueued({ entries });
+    }
+    else _config.toast('Failed to add tracks');
+    _playlistRedecorateBulk();
+  }
+
+  // The link message replaces the card's lead sentence and opens the export
+  // routes; the card itself stays as it is.
+  function _plApplyLinkGuide(card) {
+    const lead = card.querySelector('.pl-lead');
+    lead.textContent = _PL_GUIDE;
+    lead.classList.add('pl-lead-link');
+    const how = card.querySelector('.pl-how');
+    if (how) how.open = true;
+    card.hidden = false;
+    const addBtn = document.querySelector('#search-results .pl-add');
+    if (addBtn) addBtn.setAttribute('aria-expanded', 'true');
+  }
+
+  function _playlistRouteLink(input) {
+    input.value = '';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    // Already on the tab with a card in place: update it where it stands, so a
+    // reflex paste never blanks the playlist the guest was reading.
+    const card = searchFilter === 'playlist' ? document.querySelector('#search-results .pl-intake') : null;
+    if (card) { _plApplyLinkGuide(card); card.scrollIntoView({ block: 'nearest' }); return; }
+    _plShowGuide = true;
+    const tab = document.querySelector('.filter-tab[data-filter="playlist"]');
+    if (tab) tab.click(); else renderPlaylistTab();
+  }
+
+  // The filter strip is a tablist on both pages: aria-selected follows .active.
+  function _syncFilterTabAria() {
+    document.querySelectorAll('.filter-tab').forEach(t =>
+      t.setAttribute('aria-selected', t.classList.contains('active') ? 'true' : 'false'));
+  }
+
+  function _playlistLeaveForSearch() {
+    _plGen++;
+    searchFilter = _plPrevFilter === 'playlist' ? 'all' : _plPrevFilter;
+    document.querySelectorAll('.filter-tab').forEach(t =>
+      t.classList.toggle('active', t.dataset.filter === searchFilter));
+    _syncFilterTabAria();
+  }
+
   function _wireSearch() {
     document.querySelectorAll('.filter-tab').forEach(tab => {
       tab.addEventListener('click', () => {
@@ -4125,8 +4544,20 @@
         if (outOwner) _searchTabScroll[searchFilter] = outOwner.scrollTop;
         document.querySelectorAll('.filter-tab').forEach(t => t.classList.remove('active'));
         tab.classList.add('active');
+        _syncFilterTabAria();
+        const prevFilter = searchFilter;
         searchFilter = nextFilter;
-        if (lastSearchData) renderSearchResults(lastSearchData);
+        if (nextFilter === 'playlist') {
+          if (prevFilter !== 'playlist') _plPrevFilter = prevFilter;
+          // A pending debounce or in-flight search must not paint over the tab.
+          clearTimeout(searchTimer);
+          if (searchAbortController) { searchAbortController.abort(); searchAbortController = null; }
+          renderPlaylistTab();
+        } else if (lastSearchData) renderSearchResults(lastSearchData);
+        else if (prevFilter === 'playlist') {
+          _plGen++;
+          document.getElementById('search-results').innerHTML = '';
+        }
         const inOwner = _scrollOwner(document.getElementById('search-results'));
         if (inOwner) inOwner.scrollTop = _searchTabScroll[nextFilter] || 0;
       });
@@ -4144,6 +4575,12 @@
       syncSearchClear();
       clearTimeout(searchTimer);
       const q = e.target.value.trim();
+      if (q && _PL_URL_RE.test(q)) { _playlistRouteLink(input); return; }
+      if (!q && searchFilter === 'playlist') {
+        if (searchAbortController) { searchAbortController.abort(); searchAbortController = null; }
+        return;
+      }
+      if (q && searchFilter === 'playlist') _playlistLeaveForSearch();
       if (!q) {
         // Input clear rebuilds the container outside renderSearchResults —
         // cancel any in-flight drill-in fetch so it can't append stale rows.
@@ -4234,6 +4671,7 @@
     // (the scan-status probe only feeds the tracks-empty hint; it must not veto a
     // drill the user started after the tab tap). Code-review race fix.
     if (_tagDrillGen !== tagGenAtEntry) return;
+    if (searchFilter === 'playlist') { renderPlaylistTab(); return; }
     // Single chokepoint for every #search-results rebuild (new query,
     // filter-tab tap, back-from-drill-in): bump the search drill-ins'
     // generations FIRST so an in-flight style-albums OR tag-tracks fetch bails
@@ -5112,11 +5550,17 @@
         _queuedIds = next;
         _redecorateQueued();
       },
+      // Current-track push (Playlist tab): the playing track is neither queued
+      // nor addable, so the bulk count leaves it out.
+      applyNowPlaying: (trackId) => {
+        _nowPlayingId = trackId || null;
+        _playlistRedecorateBulk();
+      },
       // Guest visibility + facet tab gating (2026-06-26 plan U8). Pushed by
       // mountAppearance after the /api/appearance fetch; no-ops the hiding for
       // the admin page (admin keeps every facet). Drives both the tab bar and
       // the all-songs 'rated' sort option (read at render time).
-      setGuestVisibility: (ratingsVisible, tagsVisible, facets, guestRadioControl) => {
+      setGuestVisibility: (ratingsVisible, tagsVisible, facets, guestRadioControl, guestBulkAdd) => {
         if (!_config) return;
         _config.ratingsVisible = !!ratingsVisible;
         _config.tagsVisible = !!tagsVisible;
@@ -5129,6 +5573,10 @@
           _config.guestRadioControl = guestRadioControl;
           // A live flip re-dims / re-enables already-rendered cards.
           _radioRedecorate();
+        }
+        if (typeof guestBulkAdd === 'boolean') {
+          _config.guestBulkAdd = guestBulkAdd;
+          _playlistRedecorateBulk();
         }
         _applyTabVisibility();
       },

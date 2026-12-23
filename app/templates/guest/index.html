@@ -411,13 +411,14 @@
           <input type="search" id="search-input" placeholder="Search tracks, albums, artists, genres…">
           <button class="search-clear" type="button" aria-label="Clear search">✕</button>
         </div>
-        <div id="search-filter-tabs">
-          <span class="filter-tab active" data-filter="all">All</span>
-          <span class="filter-tab" data-filter="artists">Artists</span>
-          <span class="filter-tab" data-filter="tracks">Tracks</span>
-          <span class="filter-tab" data-filter="albums">Albums</span>
-          <span class="filter-tab" data-filter="genres">Genres</span>
-          <span class="filter-tab" data-filter="tags" style="display:none">Tags</span>
+        <div id="search-filter-tabs" role="tablist" aria-label="Search filters">
+          <button type="button" role="tab" aria-selected="true" class="filter-tab active" data-filter="all">All</button>
+          <button type="button" role="tab" aria-selected="false" class="filter-tab" data-filter="artists">Artists</button>
+          <button type="button" role="tab" aria-selected="false" class="filter-tab" data-filter="tracks">Tracks</button>
+          <button type="button" role="tab" aria-selected="false" class="filter-tab" data-filter="albums">Albums</button>
+          <button type="button" role="tab" aria-selected="false" class="filter-tab" data-filter="genres">Genres</button>
+          <button type="button" role="tab" aria-selected="false" class="filter-tab" data-filter="playlist">Playlist</button>
+          <button type="button" role="tab" aria-selected="false" class="filter-tab" data-filter="tags" style="display:none">Tags</button>
         </div>
       </div>
       <div id="search-results"></div>

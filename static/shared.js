@@ -137,6 +137,7 @@ function mountAppearance(opts) {
     // handle via setGuestVisibility so the Radio-tab station cards dim + no-op
     // the tap for a guest when off. Server route (U7) is the real enforcement.
     guest_radio_control: false,
+    guest_bulk_add: false,
     // Rating display style (2026-06-27 plan U3): install-wide look for the 0–5
     // rating, applied as a :root[data-rating-style] attribute; CSS in rail.css
     // restyles every .trk-pip. Default stars (also the bare-CSS default).
@@ -210,7 +211,7 @@ function mountAppearance(opts) {
       // so push defaults directly; the handle no-ops for the admin page.
       if (h && h.setGuestVisibility) h.setGuestVisibility(
         defaults.ratings_visible_to_guests, defaults.tags_visible_to_guests, defaults.browse_facets,
-        defaults.guest_radio_control);
+        defaults.guest_radio_control, defaults.guest_bulk_add);
       // Radio Mode (plan U10): push the guest-control flag to the playback
       // handle's radio now-playing surface too (dims the control-adjacent
       // affordance when off). No-ops on admin (authMode:'admin' → always allowed).
@@ -247,6 +248,8 @@ function mountAppearance(opts) {
         // Radio Mode guest control (plan U9): drives the Radio-tab card gating.
         if (typeof data.guest_radio_control === 'boolean')
           defaults.guest_radio_control = data.guest_radio_control;
+        if (typeof data.guest_bulk_add === 'boolean')
+          defaults.guest_bulk_add = data.guest_bulk_add;
         // Rating display style (plan U3): validate against the known set.
         if (data.rating_style === 'stars' || data.rating_style === 'dots' || data.rating_style === 'bars')
           defaults.rating_style = data.rating_style;
@@ -408,6 +411,8 @@ function mountAppearance(opts) {
       // reload. Install-wide, so no per-device override layer.
       if (ev && (ev.rating_style === 'stars' || ev.rating_style === 'dots' || ev.rating_style === 'bars'))
         defaults.rating_style = ev.rating_style;
+      if (ev && typeof ev.guest_bulk_add === 'boolean')
+        defaults.guest_bulk_add = ev.guest_bulk_add;
       _apply();
     },
     // WS reconnect: a broadcast may have been missed while disconnected.
@@ -568,7 +573,7 @@ function _ensureSortControlStyles() {
   document.head.appendChild(style);
 }
 
-function createSortControl({ id, options, value, onChange }) {
+function createSortControl({ id, options, value, onChange, label, ariaLabel }) {
   _ensureSortControlStyles();
   const opts = options || [];
   let current = (value != null && opts.some(([v]) => v === value)) ? value : (opts[0] && opts[0][0]);
@@ -579,7 +584,7 @@ function createSortControl({ id, options, value, onChange }) {
 
   const lbl = document.createElement('span');
   lbl.style.cssText = 'font-size:.78rem;color:var(--muted)';
-  lbl.textContent = 'Sort:';
+  lbl.textContent = label != null ? label : 'Sort:';
 
   const wrap = document.createElement('div');
   wrap.className = 'jp-sortctl-wrap';
@@ -594,7 +599,7 @@ function createSortControl({ id, options, value, onChange }) {
   trigger.setAttribute('aria-haspopup', 'listbox');
   trigger.setAttribute('aria-expanded', 'false');
   trigger.setAttribute('aria-controls', popId);
-  trigger.setAttribute('aria-label', 'Sort order');
+  trigger.setAttribute('aria-label', ariaLabel || 'Sort order');
   trigger.innerHTML = `<span class="jp-sortctl-label">${_esc(labelFor(current))}</span>` +
                       `<span class="jp-sortctl-caret" aria-hidden="true">▾</span>`;
 

@@ -337,4 +337,5 @@ def test_appearance_changed_event_serialises():
         "rail_alpha_mode": "english",
         "rail_artist_threshold": 2, "rail_album_threshold": 2,
         "rating_style": "dots",
+        "guest_bulk_add": False,
     }

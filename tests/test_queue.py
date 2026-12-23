@@ -104,6 +104,61 @@ async def test_append_many_while_locked_raises_and_does_not_mutate(engine):
     assert engine.queue == []
 
 
+# ── append_up_to (fill-to-cap batch, playlist bulk add) ───────────────────────
+
+async def test_append_up_to_adds_all_when_room(engine):
+    tracks = [make_track(f"t{i}") for i in range(4)]
+    items, skipped_full = await engine.append_up_to(tracks)
+    assert [i.track_id for i in items] == ["t0", "t1", "t2", "t3"]
+    assert skipped_full == 0
+    assert [i.track_id for i in engine.queue] == ["t0", "t1", "t2", "t3"]
+
+
+async def test_append_up_to_fills_to_cap_in_order_and_reports_the_rest(engine, monkeypatch):
+    """Unlike append_many, a batch larger than the remaining room lands the
+    first rows that fit and reports how many did not, so a long playlist on
+    a nearly full queue is not refused wholesale."""
+    import app.queue.engine as eng
+    monkeypatch.setattr(eng, "_MAX_QUEUE_DEPTH", 6)
+    for i in range(4):
+        await engine.append(make_track(f"pre{i}"))
+    tracks = [make_track(f"t{i}") for i in range(5)]
+    items, skipped_full = await engine.append_up_to(tracks)
+    assert [i.track_id for i in items] == ["t0", "t1"]
+    assert skipped_full == 3
+    assert len(engine.queue) == 6
+
+
+async def test_append_up_to_at_cap_adds_nothing(engine, monkeypatch):
+    import app.queue.engine as eng
+    monkeypatch.setattr(eng, "_MAX_QUEUE_DEPTH", 2)
+    await engine.append(make_track("a"))
+    await engine.append(make_track("b"))
+    items, skipped_full = await engine.append_up_to([make_track("c")])
+    assert items == [] and skipped_full == 1
+    assert [i.track_id for i in engine.queue] == ["a", "b"]
+
+
+async def test_append_up_to_while_locked_raises_and_does_not_mutate(engine):
+    await engine.lock()
+    with pytest.raises(QueueLockError):
+        await engine.append_up_to([make_track("t0")])
+    assert engine.queue == []
+
+
+async def test_append_up_to_bypass_lock_and_owner_token(engine):
+    await engine.lock()
+    items, _ = await engine.append_up_to(
+        [make_track("t0"), make_track("t1")], bypass_lock=True, owner_token="tok-1")
+    assert [i.owner_token for i in items] == ["tok-1", "tok-1"]
+    assert [i.owner_token for i in engine.queue] == ["tok-1", "tok-1"]
+
+
+async def test_append_up_to_empty_list_is_noop(engine):
+    assert await engine.append_up_to([]) == ([], 0)
+    assert engine.queue == []
+
+
 async def test_append_many_bypass_lock_succeeds_on_locked_queue(engine):
     await engine.lock()
     tracks = [make_track(f"t{i}") for i in range(3)]

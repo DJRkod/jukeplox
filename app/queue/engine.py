@@ -160,6 +160,36 @@ class QueueEngine:
         await self._emit("queue_changed")
         return items
 
+    async def append_up_to(
+        self, tracks: list[Track], *, bypass_lock: bool = False,
+        owner_token: str | None = None,
+    ) -> tuple[list[QueueItem], int]:
+        """Append as many of ``tracks`` as the queue has room for, in order.
+
+        The playlist bulk add's batch policy: a long playlist on a nearly full
+        queue lands the rows that fit and reports how many did not, instead
+        of the all-or-nothing refusal ``append_many`` gives an album. Takes
+        the lock once; a locked queue still raises ``QueueLockError`` before
+        any mutation. Returns ``(appended items, skipped_full)``. Every item
+        carries ``owner_token`` so the browser that minted it can remove its
+        own rows. Emits one ``queue_changed`` for the batch, and none when
+        nothing fit.
+        """
+        if not tracks:
+            return [], 0
+        async with self._lock:
+            if self._locked and not bypass_lock:
+                raise QueueLockError("Guest queuing is currently locked")
+            room = max(0, _MAX_QUEUE_DEPTH - len(self._queue))
+            fitting = tracks[:room]
+            items = [QueueItem(track=t, owner_token=owner_token) for t in fitting]
+            self._queue.extend(items)
+            if items:
+                await self._persist()
+        if items:
+            await self._emit("queue_changed")
+        return items, len(tracks) - len(items)
+
     async def remove_last_matching(self, track_id: str, added_at: str) -> bool:
         """Undo support (collected-library plan U5): remove the LAST queue
         entry matching BOTH receipt fields. Returns False when no entry
