@@ -390,7 +390,10 @@ function connectWS() {
   };
   ws.onmessage = (e) => {
     const msg = JSON.parse(e.data);
-    if (msg.type === 'now_playing_changed') playbackHandle.applyNowPlaying(msg);
+    if (msg.type === 'now_playing_changed') {
+      playbackHandle.applyNowPlaying(msg);
+      if (browseHandle) browseHandle.applyNowPlaying(msg.track_id);
+    }
     else if (msg.type === 'playback_state_changed') playbackHandle.applyPlaybackState(msg);
     else if (msg.type === 'radio_state') {
       // Radio Mode (2026-08-11 plan U9): repaint the Radio-tab active-dot +
@@ -451,6 +454,10 @@ connectWS();
     // ✕ until the next render. refreshQueueState after the (synchronous) save
     // guarantees a render with the receipt present (race fix).
     onQueued: (receipt) => { queueReceipts.save(receipt); refreshQueueState(); },
+    // Playlist bulk add: reserve + persist an ownership token before the
+    // request, the same durable store Surprise Me uses, so the guest can
+    // remove bulk-added rows even when the response is lost.
+    reserveOwnerToken: () => surpriseTokens.reserve(),
   });
   appearanceHandle = mountAppearance({ getHandle: () => browseHandle, getPlaybackHandle: () => playbackHandle });
 })();

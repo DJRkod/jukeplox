@@ -29,6 +29,7 @@
 /admin/plex/libraries/
 /admin/queue
 /admin/queue/
+/admin/queue/batch
 /admin/queue/clear
 /admin/queue/lock
 /admin/queue/move
@@ -66,7 +67,10 @@
 /api/pattern-rules
 /api/play-counts
 /api/playback/position
+/api/playlist/import
+/api/playlist/match
 /api/queue
+/api/queue/batch
 /api/queue/surprise
 /api/queue/undo
 /api/radio/current

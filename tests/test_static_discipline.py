@@ -258,6 +258,11 @@ FORBIDDEN_SYMBOLS = {
     # Per-page files dispatch the radio_state event to these handles by method
     # call (never a declaration) — forbidding the names fires only on a fork.
     "applyRadioState", "applyRadioNowPlaying", "setRadioControl", "setGuestVisibility",
+    # Playlist tab (Search filter): the whole view — store, picker, intake,
+    # match-on-open render, row builders, bulk add — lives ONLY in
+    # static/browse/index.js. The _playlist* / _pl* pattern below covers the
+    # helpers; the renderer is named here because it is camelCase.
+    "renderPlaylistTab",
     "gStartTick", "gStopTick", "gStartSync", "gStopSync",
     "startProgressTick", "stopProgressTick", "startProgressSync", "stopProgressSync",
     "gFmtMs", "fmtMs",
@@ -491,7 +496,9 @@ FORBIDDEN_SYMBOL_PATTERNS = [
     # Radio Mode (2026-08-11 plan / FE7): _radio* reserved for the shared browse
     # + playback modules — a future per-page _radio* fork (station list, hydrate,
     # activate, announce helpers) must fail here.
-    re.compile(r"^(_rail|_alpha|_density|_magnetic|computeLetter|cancelRail|_radio)"),
+    # Playlist tab: _playlist* and _pl* (its store, picker, intake, row and
+    # bulk helpers) are reserved for the shared browse module.
+    re.compile(r"^(_rail|_alpha|_density|_magnetic|computeLetter|cancelRail|_radio|_playlist|_pl[A-Z_])"),
 ]
 
 

@@ -1403,6 +1403,35 @@ def test_settings_surprise_toggle_broadcasts_appearance_event(client, mock_state
     assert appearance[0].surprise_me_enabled is False
 
 
+def test_settings_guest_bulk_add_persists_and_broadcasts_live(client, mock_state):
+    """Toggling the Playlist tab's guest bulk-add permission persists "1"/"0" and
+    rides the appearance broadcast carrying the NEW value, so an open guest page
+    shows or hides the button without a reload (unlike the reload-only
+    tags/ratings visibility flags)."""
+    store: dict[str, str] = {}
+    async def fake_get(key, default=None): return store.get(key, default)
+    async def fake_set(key, value): store[key] = value
+    events: list = []
+    async def cap(ev): events.append(ev)
+    with patch("app.database.get_setting", AsyncMock(side_effect=fake_get)), \
+         patch("app.database.set_setting", AsyncMock(side_effect=fake_set)), \
+         patch("app.events.bus.manager.broadcast_to_all", AsyncMock(side_effect=cap)):
+        on = client.post("/admin/settings", json={"guest_bulk_add": True})
+        off = client.post("/admin/settings", json={"guest_bulk_add": False})
+    assert on.status_code == 200 and off.status_code == 200
+    assert store["guest_bulk_add"] == "0"
+    appearance = [e for e in events if getattr(e, "type", None) == "appearance_changed"]
+    assert [e.guest_bulk_add for e in appearance] == [True, False]
+
+
+def test_settings_guest_bulk_add_hydrates_admin_settings(client, mock_state):
+    """GET /admin/settings carries the flag so the Setup checkbox hydrates."""
+    with patch("app.api.admin.database.get_setting", AsyncMock(return_value=None)):
+        resp = client.get("/admin/settings")
+    assert resp.status_code == 200
+    assert resp.json()["guest_bulk_add"] is False
+
+
 def test_settings_persists_surprise_diversity(client, mock_state):
     with patch("app.api.admin.database.set_setting", AsyncMock()) as ss:
         resp = client.post("/admin/settings", json={"surprise_me_diversity": "album"})
@@ -3039,6 +3068,27 @@ async def test_admin_append_album_get_album_keyerror_returns_404(client, mock_st
 # ── Backend parity: /api/queue vs /admin/queue equivalence ────────────────────
 
 
+async def test_admin_batch_add_is_never_gated_and_bypasses_lock(client, mock_state):
+    """The admin page's "Add all available" works with the guest setting off and
+    while the queue is locked; it returns the same receipt shape as the guest
+    route so the shared browse module handles both identically."""
+    qe, plex = mock_state
+    async def get_track(tid):
+        return make_track(tid)
+    plex.get_track = AsyncMock(side_effect=get_track)
+    await qe.lock()
+    with patch("app.state.get_plex_client", AsyncMock(return_value=plex)), \
+         patch("app.api.guest._catalog_active", AsyncMock(return_value=False)), \
+         patch("app.database.get_guest_bulk_add", AsyncMock(return_value=False)):
+        resp = client.post("/admin/queue/batch",
+                           json={"track_ids": ["t0", "t1", "t0"], "owner_token": "tok-a"})
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["tracks_added"] == 2 and data["skipped_queued"] == 0
+    assert [e["track_id"] for e in data["entries"]] == ["t0", "t1"]
+    assert [i.owner_token for i in qe.queue] == ["tok-a", "tok-a"]
+
+
 async def test_guest_admin_queue_endpoints_parity(client, mock_state):
     """Both endpoints accept the same request body shape and produce equivalent
     observable behavior (same tracks_added, same enqueued track IDs) for an
@@ -4086,6 +4136,7 @@ async def test_settings_default_scheme_persists_and_broadcasts(client, mock_stat
             "rail_alpha_mode": "english",
             "rail_artist_threshold": 2, "rail_album_threshold": 2,
             "rating_style": "stars",
+            "guest_bulk_add": False,
         }
         assert client.get("/admin/settings").json()["default_scheme"] == "king-crimson"
 

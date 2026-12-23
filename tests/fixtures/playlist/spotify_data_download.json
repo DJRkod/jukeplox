@@ -1,0 +1,28 @@
+{
+  "playlists": [
+    {
+      "name": "Friday Night Drive",
+      "lastModifiedDate": "2024-06-01",
+      "items": [
+        {"track": {"trackName": "Satellite Heart", "artistName": "Dune Radio", "albumName": "Coastline Signals", "trackUri": "spotify:track:0000000000000000000001"}, "episode": null, "localTrack": null, "addedDate": "2024-05-01"},
+        {"track": {"trackName": "Paper Lighthouse", "artistName": "Marlow, Finch & Co", "albumName": "Harbour Tales", "trackUri": "spotify:track:0000000000000000000002"}, "episode": null, "localTrack": null, "addedDate": "2024-05-02"},
+        {"track": null, "episode": {"episodeName": "Episode 12: Tidal Notes", "showName": "The Quiet Pier", "episodeUri": "spotify:episode:0000000000000000000003"}, "localTrack": null, "addedDate": "2024-05-03"}
+      ]
+    },
+    {
+      "name": "Sunday Kitchen",
+      "lastModifiedDate": "2024-06-02",
+      "items": [
+        {"track": {"trackName": "Copper Kettle Waltz", "artistName": "The Lanterns", "albumName": "Small Rooms", "trackUri": "spotify:track:0000000000000000000004"}, "episode": null, "localTrack": null, "addedDate": "2024-05-04"},
+        {"track": null, "episode": null, "localTrack": {"trackName": "Garage Demo 3", "albumName": "", "uri": "spotify:local:::Garage+Demo+3:180"}, "addedDate": "2024-05-05"}
+      ]
+    },
+    {
+      "name": "Late Shift",
+      "lastModifiedDate": "2024-06-03",
+      "items": [
+        {"track": {"trackName": "Neon Ferry", "artistName": "Ostra Vale", "albumName": "Night Crossings", "trackUri": "spotify:track:0000000000000000000005"}, "episode": null, "localTrack": null, "addedDate": "2024-05-06"}
+      ]
+    }
+  ]
+}

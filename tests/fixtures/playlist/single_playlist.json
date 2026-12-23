@@ -1,0 +1,8 @@
+{
+  "name": "Road Trip Classics",
+  "lastModifiedDate": "2019-08-10",
+  "items": [
+    {"track": {"trackName": "Neon Ferry", "artistName": "Ostra Vale", "albumName": "Night Crossings"}, "episode": null, "localTrack": null},
+    {"track": {"trackName": "Satellite Heart", "artistName": "Dune Radio", "albumName": "Coastline Signals"}, "episode": null, "localTrack": null}
+  ]
+}

@@ -720,13 +720,14 @@
               <input type="search" id="search-input" placeholder="Search tracks, albums, artists, genres…">
               <button class="search-clear" type="button" aria-label="Clear search">✕</button>
             </div>
-            <div id="search-filter-tabs">
-              <button class="filter-tab active" data-filter="all">All</button>
-              <button class="filter-tab" data-filter="artists">Artists</button>
-              <button class="filter-tab" data-filter="tracks">Tracks</button>
-              <button class="filter-tab" data-filter="albums">Albums</button>
-              <button class="filter-tab" data-filter="genres">Genres</button>
-              <button class="filter-tab" data-filter="tags" style="display:none">Tags</button>
+            <div id="search-filter-tabs" role="tablist" aria-label="Search filters">
+              <button type="button" role="tab" aria-selected="true" class="filter-tab active" data-filter="all">All</button>
+              <button type="button" role="tab" aria-selected="false" class="filter-tab" data-filter="artists">Artists</button>
+              <button type="button" role="tab" aria-selected="false" class="filter-tab" data-filter="tracks">Tracks</button>
+              <button type="button" role="tab" aria-selected="false" class="filter-tab" data-filter="albums">Albums</button>
+              <button type="button" role="tab" aria-selected="false" class="filter-tab" data-filter="genres">Genres</button>
+              <button type="button" role="tab" aria-selected="false" class="filter-tab" data-filter="playlist">Playlist</button>
+              <button type="button" role="tab" aria-selected="false" class="filter-tab" data-filter="tags" style="display:none">Tags</button>
             </div>
           </div>
           <div id="search-results"><p class="a-loading">Type to search your Plex library.</p></div>
@@ -1199,6 +1200,16 @@
         <div class="radio-group">
           <label><input type="checkbox" id="guest-radio-control"> Let guests start/switch radio stations</label>
           <button type="button" class="info-i" title="Off by default. Guests can always stop radio and browse stations; only the host can start or switch a station unless this is checked.">&#9432;</button>
+        </div>
+      </div>
+      <!-- Playlist tab bulk add: let guests queue every available row of an
+           imported playlist at once. Default OFF; the server enforces it; the
+           admin page always has the button. -->
+      <div class="panel-row">
+        <label>Playlist bulk add:</label>
+        <div class="radio-group">
+          <label><input type="checkbox" id="guest-bulk-add"> Let guests add all available playlist tracks at once</label>
+          <button type="button" class="info-i" title="Off by default. Guests can always queue playlist tracks one at a time; the Add all available button appears for them only when this is checked. You always have it.">&#9432;</button>
         </div>
       </div>
       <div class="panel-row">

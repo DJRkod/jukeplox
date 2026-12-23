@@ -88,6 +88,7 @@ class AppearanceChangedEvent:
     # Rating display style (2026-06-27): carried so an admin change reaches
     # connected clients live (admin + guests), the same way scheme/view do.
     rating_style: str = "stars"
+    guest_bulk_add: bool = False
 
     def to_json(self) -> dict:
         return asdict(self)

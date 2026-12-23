@@ -3141,6 +3141,7 @@ COMMIT_ON_CHANGE = [
     ("ratings-visible-to-guests", "ratings_visible_to_guests"),
     ("tags-visible-to-guests", "tags_visible_to_guests"),
     ("guest-radio-control", "guest_radio_control"),
+    ("guest-bulk-add", "guest_bulk_add"),
     ("facet-genre", "facet_genre"),
     ("facet-years", "facet_years"),
     ("facet-mostplayed", "facet_mostplayed"),
@@ -4702,3 +4703,162 @@ def test_row_identity_uses_the_existing_item_reference():
     )
     assert js.count("cell._jpItem = album") >= 1
     assert js.count("cell._jpItem = artist") >= 1
+
+
+# ── Search Playlist tab (2026-12-23) ──────────────────────────────────────────
+# A guest's exported Spotify playlist shown in order with exact / probable /
+# unavailable rows, loaded from a file, stored on the device, re-matched on
+# every open, with an admin-gated "Add all available". The whole view lives in
+# the shared browse module; the repo has no JS runner, so these pins hold the
+# structural decisions the plan settled.
+
+def _playlist_section(browse: str) -> str:
+    start = browse.index("// ── Playlist tab (Search filter)")
+    end = browse.index("function _wireSearch()")
+    return browse[start:end]
+
+
+def test_playlist_tab_sits_after_genres_in_both_templates():
+    for name, path in (("guest", GUEST_TEMPLATE), ("admin", ADMIN_TEMPLATE)):
+        src = path.read_text(encoding="utf-8")
+        order = re.findall(r'data-filter="([a-z]+)"', src)
+        assert order[:6] == ["all", "artists", "tracks", "albums", "genres", "playlist"], (
+            f"{name} filter strip must carry the Playlist tab right after Genres; got {order}")
+
+
+def test_playlist_bulk_add_files_receipts_and_marks_rows():
+    browse = BROWSE_JS.read_text(encoding="utf-8")
+    sec = _playlist_section(browse)
+    m = re.search(r"async function _playlistAddAll\([^)]*\)\s*\{(.*?)\n  \}\n", sec, re.S)
+    assert m, "the bulk-add handler must exist in the Playlist section"
+    body = m.group(1)
+    assert "_config.onQueued({ entries })" in body, (
+        "the batch path must hand the server's entries to onQueued as one group, "
+        "the way an album add does, or the guest cannot remove what it bulk-added")
+    assert "_queuedIds.add(" in body and "_redecorateQueued()" in body, (
+        "added rows must be marked queued (ember) from the receipts, not left for the next snapshot")
+    assert "_config.reserveOwnerToken()" in body and "body.owner_token = token" in body, (
+        "the ownership token is reserved and persisted by the page before the request "
+        "(the Surprise Me store) so a lost response still leaves the rows removable")
+    assert "bulk_add_disabled" in body, "a 403 from the setting must be named to the guest"
+
+
+def test_playlist_row_controls_stop_propagation():
+    sec = _playlist_section(BROWSE_JS.read_text(encoding="utf-8"))
+    for fn in ("_plPickerRow", "_playlistRedecorateBulk"):
+        m = re.search(rf"function {fn}\([^)]*\)\s*\{{(.*?)\n  \}}\n", sec, re.S)
+        assert m and "e.stopPropagation()" in m.group(1), (
+            f"{fn} adds a control inside a tappable region; its click must stop propagation")
+
+
+def test_playlist_unavailable_row_is_inert_and_announced():
+    sec = _playlist_section(BROWSE_JS.read_text(encoding="utf-8"))
+    m = re.search(r"function _playlistUnavailableRow\([^)]*\)\s*\{(.*?)\n  \}\n", sec, re.S)
+    assert m, "unavailable rows need their own builder"
+    body = m.group(1)
+    assert "dataset.trackId" not in body and "data-track-id" not in body, (
+        "an unavailable row carries no track id, so the queued-ember and rating decorators skip it")
+    assert "addEventListener('click'" not in body, "an unavailable row has no click handler"
+    assert "aria-disabled" in body and "pl-na" in body, (
+        "assistive tech must learn the row will not queue: aria-disabled plus a hidden label")
+    assert "makeTrackRow(" not in body, "the unavailable builder must not go through makeTrackRow (it wires queueing)"
+
+
+def test_playlist_render_bumps_generation_before_its_await_and_checks_after():
+    sec = _playlist_section(BROWSE_JS.read_text(encoding="utf-8"))
+    m = re.search(r"async function renderPlaylistTab\(\)\s*\{(.*?)\n  \}\n", sec, re.S)
+    assert m, "renderPlaylistTab must exist"
+    body = m.group(1)
+    bump = body.index("const gen = ++_plGen;")
+    await_pos = body.index("await _api('POST', '/api/playlist/match'")
+    check = body.index("if (gen !== _plGen) return;")
+    assert bump < await_pos < check, (
+        "#search-results has several owners: bump the generation before the first await "
+        "and bail after it, or a stale match paints over a newer tab")
+    for cancel in ("_cancelTagDrill();", "_teardownBroadTier();"):
+        assert body.index(cancel) < await_pos, f"{cancel} must run before the await"
+
+
+def test_playlist_picker_capped_and_summary_reserves_height():
+    rail = RAIL_CSS.read_text(encoding="utf-8")
+    pop = re.search(r"\.pl-picker \.jp-sortctl-pop\s*\{([^}]*)\}", rail)
+    assert pop and "max-height" in pop.group(1) and "overflow-y: auto" in pop.group(1), (
+        "the loaded-playlists popover must cap its height so thirty playlists fit a phone")
+    summ = re.search(r"\.pl-summary\s*\{([^}]*)\}", rail)
+    assert summ and "min-height" in summ.group(1), (
+        "the summary strip arrives after the match call; reserve its height so rows do not reflow")
+    assert re.search(r"\.pl-unavailable \.list-title\s*\{[^}]*color", rail), (
+        "unavailable rows dim via the shared stylesheet, not a template")
+
+
+def test_playlist_url_pattern_accepts_playlist_links_only():
+    sec = _playlist_section(BROWSE_JS.read_text(encoding="utf-8"))
+    m = re.search(r"const _PL_URL_RE = /(.*)/i;", sec)
+    assert m, "the search-box URL pattern must be a single regex literal"
+    # Translate the JS literal to Python: the body is plain ECMAScript syntax
+    # that re also accepts (no lookbehind, no named groups).
+    pat = re.compile(m.group(1), re.I)
+    accepted = [
+        "https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M",
+        "https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M?si=abc123",
+        "https://open.spotify.com/intl-de/playlist/37i9dQZF1DXcBWIGoYBM5M",
+        "spotify:playlist:37i9dQZF1DXcBWIGoYBM5M",
+        "https://spotify.link/AbCdEf123",
+    ]
+    rejected = [
+        "https://open.spotify.com/album/37i9dQZF1DXcBWIGoYBM5M",
+        "https://open.spotify.com/track/37i9dQZF1DXcBWIGoYBM5M",
+        "https://open.spotify.com/artist/37i9dQZF1DXcBWIGoYBM5M",
+        "open.spotify.com/pl",
+        "spotify playlist",
+    ]
+    for s in accepted:
+        assert pat.match(s), f"should route to the Playlist tab: {s}"
+    for s in rejected:
+        assert not pat.match(s), f"should run an ordinary search: {s}"
+
+
+def test_playlist_link_is_recognised_before_the_search_debounce_and_never_fetched():
+    browse = BROWSE_JS.read_text(encoding="utf-8")
+    wire = browse[browse.index("function _wireSearch()"):browse.index("async function doSearch(")]
+    route = wire.index("_PL_URL_RE.test(q)")
+    debounce = wire.index("searchTimer = setTimeout(() => doSearch(q), 400)")
+    assert route < debounce, "the link check must run before the search debounce is armed"
+    sec = _playlist_section(browse)
+    assert "spotify.com/" not in sec.replace("open\\.spotify\\.com", ""), (
+        "the Playlist section must never build a Spotify URL to fetch; the only mention is the pattern")
+    assert "fetch('/api/playlist/import'" in sec and sec.count("fetch(") == 1, (
+        "the only fetch the Playlist section makes itself is the local upload")
+
+
+def test_playlist_store_replaces_same_name_and_caps_at_ten():
+    sec = _playlist_section(BROWSE_JS.read_text(encoding="utf-8"))
+    m = re.search(r"save\(name, entries, truncated\)\s*\{(.*?)\n    \},", sec, re.S)
+    assert m, "the device store needs a save() that takes name, entries, truncated"
+    body = m.group(1)
+    assert ".filter(p => p.key !== key)" in body, (
+        "loading a playlist with the same normalised name must replace the earlier copy")
+    assert "slice(0, _PL_CAP)" in body and "const _PL_CAP = 10;" in sec, (
+        "the store keeps the ten most recent and evicts the oldest")
+
+
+def test_playlist_tab_has_its_own_render_path_in_search():
+    browse = BROWSE_JS.read_text(encoding="utf-8")
+    render = browse[browse.index("async function renderSearchResults(data)"):]
+    render = render[:render.index("const el = document.getElementById('search-results');")]
+    assert "if (searchFilter === 'playlist') { renderPlaylistTab(); return; }" in render, (
+        "renderSearchResults must branch to the Playlist view AFTER its generation checks "
+        "and before it touches the DOM, so the stale-render guard still applies")
+    assert render.index("if (gen !== _searchRenderGen) return;") < render.index("renderPlaylistTab()")
+    wire = browse[browse.index("function _wireSearch()"):browse.index("async function doSearch(")]
+    assert "if (nextFilter === 'playlist')" in wire, (
+        "the tab-click handler must render the Playlist tab even when no search result exists")
+    assert "if (!q && searchFilter === 'playlist')" in wire, (
+        "clearing the search box while the Playlist tab is showing must leave the playlist in place")
+
+
+def test_playlist_renderer_names_forbidden_in_per_page_files():
+    for path in (GUEST_APP, ADMIN_APP):
+        src = path.read_text(encoding="utf-8")
+        for name in ("renderPlaylistTab", "_playlistStore", "_playlistUnavailableRow", "_playlistAddAll"):
+            assert name not in src, f"{path.name} must not fork {name}; it lives in static/browse/index.js"

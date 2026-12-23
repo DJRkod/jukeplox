@@ -209,6 +209,62 @@ async def get_track(identity: str) -> dict | None:
         return dict(row) if row else None
 
 
+async def find_tracks_by_identity(title_base: str, artist_base_key: str) -> list[dict]:
+    """Every track whose ``(title_base, artist_base_key)`` equals the given
+    pair — one probe of ``idx_catalog_track_identity``, the playlist matcher's
+    exact tier. Several rows can share a pair (same song on different
+    releases); the caller chooses among them. Ordered by identity so the
+    caller's lowest-id tie-break is deterministic."""
+    if not title_base or not artist_base_key:
+        return []
+    async with database._conn().execute(
+        f"SELECT {_TRACK_COLS} FROM catalog_track"
+        " WHERE title_base = ? AND artist_base_key = ? ORDER BY identity",
+        (title_base, artist_base_key),
+    ) as cur:
+        return [dict(row) async for row in cur]
+
+
+def _prefix_upper_bound(prefix: str) -> str:
+    """The smallest string greater than every string that starts with
+    ``prefix``: bump its last code point. Keeps ``title_base >= ? AND
+    title_base < ?`` a pure index range (no LIKE, no function on the column)."""
+    code = ord(prefix[-1]) + 1
+    if code == 0xD800:  # skip the surrogate block: not bindable as text
+        code = 0xE000
+    if code > 0x10FFFF:
+        return prefix + "\U0010ffff"
+    return prefix[:-1] + chr(code)
+
+
+# The playlist matcher's prefix tier is bounded: a pool larger than this is
+# too ambiguous to pick a probable match from (a one-letter title against a
+# big library), and an unauthenticated request must not be able to
+# materialise a large slice of the table per entry.
+MAX_PREFIX_CANDIDATES = 300
+
+
+async def find_tracks_by_title_prefix(prefix: str) -> list[dict]:
+    """Every track whose ``title_base`` starts with ``prefix`` — an index range
+    on the leading column of ``idx_catalog_track_identity``, the playlist
+    matcher's candidate pool for a title that did not hit exactly (a
+    catalog-side "(Remastered 2019)" is still found for the bare entry title).
+    An empty prefix returns nothing rather than the whole table, and a pool
+    above ``MAX_PREFIX_CANDIDATES`` returns nothing: it is too ambiguous to
+    choose from, and the entry stays unavailable."""
+    if not prefix:
+        return []
+    async with database._conn().execute(
+        f"SELECT {_TRACK_COLS} FROM catalog_track"
+        " WHERE title_base >= ? AND title_base < ? ORDER BY identity LIMIT ?",
+        (prefix, _prefix_upper_bound(prefix), MAX_PREFIX_CANDIDATES + 1),
+    ) as cur:
+        rows = await cur.fetchall()
+    if len(rows) > MAX_PREFIX_CANDIDATES:
+        return []
+    return [dict(row) for row in rows]
+
+
 async def get_all_tracks() -> list[dict]:
     """Every track row — the candidate pool for the multi-source search floor
     (U8/U13). NOTE: this streams the WHOLE table; for a single random pick use

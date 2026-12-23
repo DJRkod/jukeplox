@@ -1574,6 +1574,16 @@ async def get_guest_radio_control() -> bool:
     return (await get_setting("guest_radio_control")) == "1"
 
 
+async def get_guest_bulk_add() -> bool:
+    """Whether guests may queue every available row of an imported playlist
+    at once ("Add all available" on the Search Playlist tab). Stored "1"/"0";
+    DEFAULT OFF. The guest batch queue route enforces it server-side (403 when
+    off); ``/api/appearance`` and the appearance broadcast expose it so the
+    shared browse module shows or hides the button live; the Setup checkbox
+    writes it. The admin page is never gated."""
+    return (await get_setting("guest_bulk_add")) == "1"
+
+
 # ── Radio Browser last-known-good mirror list (radio U1 / R13) ───────────────
 # The Radio Browser directory is discovered live off the `all.api.radio-browser.info`
 # A-pool; we persist the last successfully-discovered host list as a JSON array so

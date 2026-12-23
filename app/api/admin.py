@@ -17,6 +17,7 @@ from pydantic import BaseModel, Field, field_validator
 
 from app.api.auth_routes import require_admin, SESSION_COOKIE
 from app.api.guest import (
+    QueueBatchRequest,
     enabled_libraries,
     validate_plex_id,
     _annotate_plex_held,
@@ -1463,6 +1464,16 @@ async def admin_append_to_queue(body: AdminQueueAppendRequest):
             "tracks_filtered": tracks_filtered}
 
 
+@router.post("/queue/batch")
+async def admin_append_batch_to_queue(body: QueueBatchRequest):
+    """Playlist bulk add from the admin page: the guest route's shared body
+    with the lock bypassed and no guest_bulk_add gate (the host is never
+    gated). Same request and receipt shape so the shared browse module
+    handles both."""
+    from app.api.guest import _batch_queue_add
+    return await _batch_queue_add(body.track_ids, body.owner_token, bypass_lock=True)
+
+
 @router.get("/queue")
 async def get_queue():
     from app.output import session as output_session
@@ -2189,6 +2200,7 @@ async def get_settings():
         # Radio Mode (2026-08-11 plan U8, R9): guest radio-control toggle
         # (default off). Hydrates the Setup checkbox.
         "guest_radio_control": await database.get_guest_radio_control(),
+        "guest_bulk_add": await database.get_guest_bulk_add(),
         **{f"facet_{k}": v for k, v in (await database.get_browse_facets()).items()},
         # Closing Time mode (2026-06-24): off by default. Trigger song (title +
         # artist) and the send-off message are admin-editable; defaults are
@@ -2277,6 +2289,7 @@ class SettingsRequest(BaseModel):
     # app/api/radio.py (guest stop + browse always allowed). Client dim is
     # cosmetic — the route is the enforcement.
     guest_radio_control: bool | None = None
+    guest_bulk_add: bool | None = None
     facet_genre: bool | None = None
     facet_years: bool | None = None
     facet_mostplayed: bool | None = None
@@ -2548,6 +2561,11 @@ async def update_settings(body: SettingsRequest):
     )):
         await state.invalidate_ondeck()
 
+    # Playlist bulk add: written BEFORE the appearance broadcast below so the
+    # event carries the new value and open guest pages flip live.
+    if body.guest_bulk_add is not None:
+        await database.set_setting("guest_bulk_add", "1" if body.guest_bulk_add else "0")
+
     # Glow-up plan U1 (R9), extended for tile view (2026-06-15 U1): a change to
     # ANY appearance default broadcasts ALL current values; clients re-resolve
     # (their local overrides win client-side). One event, all knobs.
@@ -2560,6 +2578,7 @@ async def update_settings(body: SettingsRequest):
         or body.rail_artist_threshold is not None
         or body.rail_album_threshold is not None
         or body.rating_style is not None
+        or body.guest_bulk_add is not None
     ):
         from app.api.guest import (
             _resolve_rail_mode, _resolve_scheme, _resolve_view, _resolve_surprise_enabled,
@@ -2578,6 +2597,7 @@ async def update_settings(body: SettingsRequest):
             rail_artist_threshold=await database.get_rail_artist_threshold(),
             rail_album_threshold=await database.get_rail_album_threshold(),
             rating_style=_resolve_rating_style(await database.get_setting("rating_style")),
+            guest_bulk_add=await database.get_guest_bulk_add(),
         ))
 
     # Track ratings + tags (2026-06-26 plan U4): guest-visibility + Browse-facet

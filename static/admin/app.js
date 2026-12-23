@@ -547,7 +547,10 @@ function connectWS() {
   };
   ws.onmessage = (e) => {
     const msg = JSON.parse(e.data);
-    if (msg.type === 'now_playing_changed') playbackHandle.applyNowPlaying(msg);
+    if (msg.type === 'now_playing_changed') {
+      playbackHandle.applyNowPlaying(msg);
+      if (browseHandle) browseHandle.applyNowPlaying(msg.track_id);
+    }
     else if (msg.type === 'playback_state_changed') playbackHandle.applyPlaybackState(msg);
     else if (msg.type === 'radio_state') {
       // Radio Mode (2026-08-11 plan U9): repaint the Radio-tab active-dot +
@@ -2123,6 +2126,8 @@ async function loadSettings() {
     // (hydrate true only on an explicit true).
     const grc = document.getElementById('guest-radio-control');
     if (grc) grc.checked = s.guest_radio_control === true;
+    const gba = document.getElementById('guest-bulk-add');
+    if (gba) gba.checked = s.guest_bulk_add === true;
     ['genre', 'years', 'mostplayed', 'recentlyadded', 'highestrated'].forEach(f => {
       const el = document.getElementById('facet-' + f);
       if (el) el.checked = s['facet_' + f] !== false;
@@ -2301,6 +2306,7 @@ document.getElementById('btn-save-settings').addEventListener('click', async () 
     ['ratings-visible-to-guests', 'ratings_visible_to_guests', 'Guest rating visibility'],
     ['tags-visible-to-guests', 'tags_visible_to_guests', 'Guest tag visibility'],
     ['guest-radio-control', 'guest_radio_control', 'Guest radio control'],
+    ['guest-bulk-add', 'guest_bulk_add', 'Guest playlist bulk add'],
     ['facet-genre', 'facet_genre', 'Genre tab'],
     ['facet-years', 'facet_years', 'Years tab'],
     ['facet-mostplayed', 'facet_mostplayed', 'Most Played tab'],

@@ -190,6 +190,7 @@ from app.api.guest import router as guest_router
 from app.api.stream import router as stream_router
 from app.api.playback import router as playback_router
 from app.api.radio import guest_router as radio_guest_router, admin_router as radio_admin_router
+from app.api.playlist import router as playlist_router
 
 app.include_router(auth_router)
 app.include_router(admin_page_router)
@@ -202,6 +203,8 @@ app.include_router(playback_router)
 # no auth; play/switch gated server-side) + admin play/switch/stop (require_admin).
 app.include_router(radio_guest_router)
 app.include_router(radio_admin_router)
+# Playlist tab: export-file upload + entry matching (no auth, no outbound requests).
+app.include_router(playlist_router)
 
 
 @app.get("/health")
