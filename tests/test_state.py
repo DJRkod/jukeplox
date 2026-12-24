@@ -3011,7 +3011,7 @@ async def test_scan_status_zero_sources(tmp_path, monkeypatch):
         with patch.object(st, "get_plex_client", AsyncMock(return_value=None)):
             status = await st.scan_status()
         assert status == {"sources": 0, "scanning": False, "scanned": False, "empty": True,
-                          "refresh_failed": False, "grouping_degraded": False}
+                          "refresh_failed": False, "grouping_degraded": False, "catalog_version": None}
     finally:
         await database.close_db()
 
@@ -3024,7 +3024,7 @@ async def test_scan_status_first_scan_building(tmp_path, monkeypatch):
             status = await st.scan_status()
         # First scan: a source connected, crawl in flight, nothing stamped/stored.
         assert status == {"sources": 1, "scanning": True, "scanned": False, "empty": True,
-                          "refresh_failed": False, "grouping_degraded": False}
+                          "refresh_failed": False, "grouping_degraded": False, "catalog_version": None}
     finally:
         await database.close_db()
 
@@ -3043,8 +3043,16 @@ async def test_scan_status_scanned_with_content(tmp_path, monkeypatch):
         reg = MagicMock(); reg.sources = [MagicMock(source_type="jellyfin")]
         with patch.object(st, "get_plex_client", AsyncMock(return_value=reg)):
             status = await st.scan_status()
+        version = status.pop("catalog_version")
         assert status == {"sources": 1, "scanning": False, "scanned": True, "empty": False,
                           "refresh_failed": False, "grouping_degraded": False}
+        # Stamp + rules digest: a rule save moves it without a rescan, because
+        # the rules shape every match tier the Playlist tab caches against.
+        assert version.startswith("2026-06-30T00:00:00+00:00|")
+        await database.set_pattern_rules([["Feat", "feat.", "ft."]])
+        with patch.object(st, "get_plex_client", AsyncMock(return_value=reg)):
+            moved = (await st.scan_status())["catalog_version"]
+        assert moved != version and moved.startswith("2026-06-30T00:00:00+00:00|")
     finally:
         await database.close_db()
 
@@ -3057,6 +3065,7 @@ async def test_scan_status_scanned_but_empty(tmp_path, monkeypatch):
         with patch.object(st, "get_plex_client", AsyncMock(return_value=reg)):
             status = await st.scan_status()
         # Distinct from zero-source: a finished scan that found nothing.
+        assert status.pop("catalog_version").startswith("2026-06-30T00:00:00+00:00|")
         assert status == {"sources": 1, "scanning": False, "scanned": True, "empty": True,
                           "refresh_failed": False, "grouping_degraded": False}
     finally:
@@ -5964,8 +5973,10 @@ async def test_guest_scan_status_key_set_unchanged_under_plex_health_failures(
              patch("app.database.get_setting", AsyncMock(return_value=None)):
             status = await st.scan_status()
         assert set(status) == {"sources", "scanning", "scanned", "empty",
-                               "refresh_failed", "grouping_degraded"}
-        assert all(isinstance(v, (bool, int)) for v in status.values())
+                               "refresh_failed", "grouping_degraded", "catalog_version"}
+        # catalog_version is the computed-at stamp plus a rules digest (None
+        # here): a timestamp and hex, never a library or server name.
+        assert all(isinstance(v, (bool, int)) for k, v in status.items() if k != "catalog_version")
         blob = repr(status)
         for forbidden in ("example.invalid", "token_rejected", "no_longer_shared",
                           "account_rejected", "ServerA", "http"):

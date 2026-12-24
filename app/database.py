@@ -1550,9 +1550,11 @@ async def get_top_rated_tracks(limit: int | None = 100) -> list[dict]:
 # opts in (stored "1" = on). Facet flags default ON — every toggleable Browse
 # tab shows until the admin hides it (only an explicit "0" hides one).
 
-# The five toggleable Browse facets. The id is the canonical key the shared
-# module's tab gating uses; Search/Artists/Albums/Now are NOT toggleable.
-BROWSE_FACETS = ("genre", "years", "mostplayed", "recentlyadded", "highestrated")
+# The toggleable default-on Browse facets. The id is the canonical key the
+# shared module's tab gating uses; Search/Artists/Albums/Now are NOT
+# toggleable. Radio is the opt-in exception, handled below.
+BROWSE_FACETS = ("genre", "years", "mostplayed", "recentlyadded", "highestrated",
+                 "playlist")
 
 
 async def get_ratings_visible_to_guests() -> bool:
@@ -1576,7 +1578,7 @@ async def get_guest_radio_control() -> bool:
 
 async def get_guest_bulk_add() -> bool:
     """Whether guests may queue every available row of an imported playlist
-    at once ("Add all available" on the Search Playlist tab). Stored "1"/"0";
+    at once (the "Add N/M tracks" button on the Playlist browse tab). Stored "1"/"0";
     DEFAULT OFF. The guest batch queue route enforces it server-side (403 when
     off); ``/api/appearance`` and the appearance broadcast expose it so the
     shared browse module shows or hides the button live; the Setup checkbox
@@ -1626,8 +1628,8 @@ async def set_radio_last_known_mirrors(hosts: list[str]) -> None:
 async def get_browse_facets() -> dict[str, bool]:
     """Per-tab guest visibility. {tab_id: visible}.
 
-    The five Browse facets default True (visible until the admin hides one with an
-    explicit "0"). ``radio`` is the exception — it defaults OFF (opt-in, mirroring
+    The Browse facets in BROWSE_FACETS default True (visible until the admin
+    hides one with an explicit "0"). ``radio`` is the exception — it defaults OFF (opt-in, mirroring
     guest_radio_control), so the Radio tab is hidden from guests until the admin
     turns it on with an explicit "1"."""
     facets = {

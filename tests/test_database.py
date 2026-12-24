@@ -945,11 +945,14 @@ async def test_guest_visibility_defaults_off(db):
 async def test_browse_facets_default_on(db):
     facets = await database.get_browse_facets()
     assert set(facets) == {"genre", "years", "mostplayed", "recentlyadded",
-                           "highestrated", "radio"}
-    # The five catalogue facets are on by default; Radio is the exception — it
-    # is opt-in, so guests do not see it until an admin turns it on.
+                           "highestrated", "playlist", "radio"}
+    # The catalogue facets and the Playlist tab are on by default; Radio is the
+    # exception — it is opt-in, so guests do not see it until an admin turns it on.
     assert all(v for k, v in facets.items() if k != "radio")
+    assert facets["playlist"] is True
     assert facets["radio"] is False
+    await database.set_setting("facet_playlist", "0")
+    assert (await database.get_browse_facets())["playlist"] is False
     await database.set_setting("facet_years", "0")
     assert (await database.get_browse_facets())["years"] is False
     await database.set_setting("facet_radio", "1")

@@ -296,7 +296,7 @@ def test_appearance_ratings_tags_visibility_default_off(mock_deps):
     assert body["tags_visible_to_guests"] is False
     assert body["browse_facets"] == {
         "genre": True, "years": True, "mostplayed": True,
-        "recentlyadded": True, "highestrated": True,
+        "recentlyadded": True, "highestrated": True, "playlist": True,
         # The Radio facet is the exception: it defaults OFF (opt-in, mirroring
         # guest_radio_control), so the tab is hidden from guests until an admin
         # turns it on. Added 2026-08-12 (11fd1e7).
@@ -2628,7 +2628,7 @@ async def test_append_album_locked_returns_423(client, mock_deps):
 
 
 # ── Playlist bulk add: POST /api/queue/batch ──────────────────────────────────
-# The Search Playlist tab's "Add all available" posts the ordered catalog ids
+# The Playlist tab's "Add N/M tracks" posts the ordered catalog ids
 # of every exact and probable row. The guest route is gated by the admin's
 # guest_bulk_add setting (default off); the server de-duplicates, skips rows
 # already queued, withholds rows the output lock cannot play, fills the queue
@@ -4169,7 +4169,7 @@ def test_appearance_fresh_install_defaults(client, mock_deps):
                            # hidden from guests until an admin enables it.
                            "browse_facets": {"genre": True, "years": True, "mostplayed": True,
                                              "recentlyadded": True, "highestrated": True,
-                                             "radio": False},
+                                             "playlist": True, "radio": False},
                            "rating_style": "stars"}
 
 
@@ -4190,7 +4190,7 @@ def test_appearance_density_maps_to_waveform(client, mock_deps):
                     "guest_bulk_add": False,
                     "browse_facets": {"genre": True, "years": True, "mostplayed": True,
                                       "recentlyadded": True, "highestrated": True,
-                                      "radio": False},
+                                      "playlist": True, "radio": False},
                     "rating_style": "stars"}
 
 
@@ -4210,7 +4210,7 @@ def test_appearance_garbage_values_fall_back(client, mock_deps):
                     "guest_bulk_add": False,
                     "browse_facets": {"genre": True, "years": True, "mostplayed": True,
                                       "recentlyadded": True, "highestrated": True,
-                                      "radio": False},
+                                      "playlist": True, "radio": False},
                     "rating_style": "stars"}
 
 

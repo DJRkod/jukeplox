@@ -191,7 +191,12 @@ def _parse_duration(raw) -> int | None:
     return int(round(value))
 
 
+NAME_CAP = 100  # characters; a 300-character name made every picker option a wall of text
+
+
 def _finish(name: str, entries: list[PlaylistEntry], truncated: bool) -> ParsedPlaylist:
+    if len(name) > NAME_CAP:
+        name = name[: NAME_CAP - 1].rstrip() + "\u2026"
     return ParsedPlaylist(name=name, entries=entries, truncated=truncated)
 
 

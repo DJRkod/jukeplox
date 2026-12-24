@@ -3069,7 +3069,7 @@ async def test_admin_append_album_get_album_keyerror_returns_404(client, mock_st
 
 
 async def test_admin_batch_add_is_never_gated_and_bypasses_lock(client, mock_state):
-    """The admin page's "Add all available" works with the guest setting off and
+    """The admin page's "Add N/M tracks" works with the guest setting off and
     while the queue is locked; it returns the same receipt shape as the guest
     route so the shared browse module handles both identically."""
     qe, plex = mock_state
@@ -4254,7 +4254,8 @@ def test_set_tags_absurd_payload_422(client, mock_state):
 
 
 def test_settings_persists_visibility_and_facet_flags(client, mock_state):
-    """Plan U4: the seven bool flags persist as '1'/'0' via set_setting."""
+    """The guest-visibility and Browse-facet bool flags (ten, with the Radio
+    and Playlist tabs) persist as '1'/'0' via set_setting."""
     with patch("app.database.set_setting", AsyncMock()) as ss, \
          patch("app.events.bus.manager.broadcast_to_all", AsyncMock()):
         resp = client.post("/admin/settings", json={
@@ -4262,6 +4263,7 @@ def test_settings_persists_visibility_and_facet_flags(client, mock_state):
             "tags_visible_to_guests": False,
             "facet_years": False,
             "facet_highestrated": True,
+            "facet_playlist": False,
         })
     assert resp.status_code == 200
     persisted = {c.args[0]: c.args[1] for c in ss.call_args_list}
@@ -4269,6 +4271,7 @@ def test_settings_persists_visibility_and_facet_flags(client, mock_state):
     assert persisted.get("tags_visible_to_guests") == "0"
     assert persisted.get("facet_years") == "0"
     assert persisted.get("facet_highestrated") == "1"
+    assert persisted.get("facet_playlist") == "0"
 
 
 # ── Radio Mode guest-control toggle (2026-08-11 plan U8, R9) ─────────────────
@@ -5714,6 +5717,7 @@ _COMMIT_ON_CHANGE = [
     ("facet_recentlyadded", True),
     ("facet_highestrated", True),
     ("facet_radio", True),
+    ("facet_playlist", True),
     ("surprise_me_source_mode", "plex"),
     ("surprise_me_diversity", "artist"),
     ("volume_orientation", "vertical"),

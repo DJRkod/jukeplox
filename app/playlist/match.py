@@ -158,7 +158,8 @@ def _matched(e: _Entry, state: str, row: dict) -> dict:
     return {
         "state": state, "track_id": row["identity"], "plex_held": False,
         "title": row.get("title"), "artist": row.get("artist"),
-        "album": row.get("album"), "duration_ms": row.get("duration_ms"),
+        "album": row.get("album"), "album_id": row.get("album_identity"),
+        "duration_ms": row.get("duration_ms"),
         "entry_title": e.title, "entry_artist": e.artist,
     }
 

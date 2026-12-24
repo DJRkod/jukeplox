@@ -2295,6 +2295,8 @@ class SettingsRequest(BaseModel):
     facet_mostplayed: bool | None = None
     facet_recentlyadded: bool | None = None
     facet_highestrated: bool | None = None
+    # Playlist tab visibility (2026-12-23): default ON like the five above.
+    facet_playlist: bool | None = None
     # Radio tab visibility (2026-08-12): DEFAULT OFF (opt-in), unlike the five
     # facets above. Hides the Radio tab from guests until turned on.
     facet_radio: bool | None = None
@@ -2606,7 +2608,8 @@ async def update_settings(body: SettingsRequest):
     for _flag in ("ratings_visible_to_guests", "tags_visible_to_guests",
                   "guest_radio_control",
                   "facet_genre", "facet_years", "facet_mostplayed",
-                  "facet_recentlyadded", "facet_highestrated", "facet_radio"):
+                  "facet_recentlyadded", "facet_highestrated", "facet_radio",
+                  "facet_playlist"):
         _v = getattr(body, _flag)
         if _v is not None:
             await database.set_setting(_flag, "1" if _v else "0")
