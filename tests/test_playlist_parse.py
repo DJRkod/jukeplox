@@ -307,7 +307,9 @@ def test_long_playlist_name_is_cut():
     doc = {"name": "N" * 700, "items": [
         {"track": {"trackName": "Neon Ferry", "artistName": "Ostra Vale"}}]}
     [pl] = parse_export(json.dumps(doc).encode())
-    assert pl.name == "N" * 512
+    # 100 characters with an ellipsis: a 300-character name turned every picker
+    # option into a wall of text and was read out in full (rig review 2026-12-24).
+    assert pl.name == "N" * 99 + "\u2026" and len(pl.name) == 100
 
 
 def test_empty_input_is_empty_or_unreadable():

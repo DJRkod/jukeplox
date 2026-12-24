@@ -1630,7 +1630,7 @@
     // ember re-pulse instead. Only for a plain add — a source-specified add is a
     // "Play From Source…" reorder request and must still POST. The server 409
     // stays the backstop for races.
-    if (!sourceServerName && trackId && _queuedIds.has(trackId)) {
+    if (!sourceServerName && trackId && _isQueuedOrPlaying(trackId)) {
       _emberPulse(rowEl || _findTrackRow(trackId));
       return;
     }
@@ -1751,7 +1751,12 @@
     // payload shapes) means no class — fail open, the server gate enforces.
     if (track.plex_held === false) row.classList.add('no-plex-hold');
     const dur = track.duration_ms ? _formatDuration(track.duration_ms) : '';
-    row.innerHTML = `<div class="list-info"><div class="list-title">${_esc(track.title)}</div><div class="list-sub">${_trackSubHtml(track, dur, ctx)}</div></div><button class="kebab-btn" title="Track options" aria-haspopup="true">⋮</button>`;
+    row.innerHTML = `<button type="button" class="row-queue" aria-label="Queue ${_esc(track.title)}"></button><div class="list-info"><div class="list-title">${_esc(track.title)}</div><div class="list-sub">${_trackSubHtml(track, dur, ctx)}</div></div><button class="kebab-btn" title="Track options" aria-label="Options for ${_esc(track.title)}" aria-haspopup="true">⋮</button>`;
+    row.dataset.title = track.title || '';
+    row.querySelector('.row-queue').addEventListener('click', (e) => {
+      e.stopPropagation();
+      addTrack(track.track_id || track.id, track.title, track, null, null, row);
+    });
     row.querySelector('.kebab-btn').addEventListener('click', (e) => {
       e.stopPropagation();
       _openSheet(_trackKebabItems(track, sources, ctx, row), e.currentTarget);
@@ -2047,25 +2052,42 @@
     return null;
   }
 
+  function _isQueuedOrPlaying(id) {
+    return !!id && (_queuedIds.has(id) || id === _nowPlayingId);
+  }
+
+  function _setAttr(el, name, value) {
+    if (el && el.getAttribute(name) !== value) el.setAttribute(name, value);
+  }
+
   // Idempotent per-row applier. Adds a real, AT-visible ♪ ember (aria-label
-  // "in queue" — the glyph is decorative to AT) when the row's track is queued;
-  // removes it otherwise. Keyed on row.dataset.trackId so it can re-run freely.
+  // "in queue", or "playing now" for the current track — the glyph is
+  // decorative to AT) when the row's track is queued or playing; removes it
+  // otherwise. Keyed on row.dataset.trackId so it can re-run freely.
   function _applyQueuedEmber(row) {
     const tid = row.dataset.trackId;
     if (!tid) return;
     const existing = row.querySelector(':scope > .jp-qember');
-    if (_queuedIds.has(tid)) {
+    const playing = tid === _nowPlayingId;
+    const rq = row.querySelector(':scope > .row-queue');
+    const title = row.dataset.title || '';
+    if (_isQueuedOrPlaying(tid)) {
       row.dataset.queued = '1';
-      if (!existing) {
-        const em = document.createElement('span');
+      let em = existing;
+      if (!em) {
+        em = document.createElement('span');
         em.className = 'jp-qember jp-qember-enter';
-        em.setAttribute('aria-label', 'in queue');
         em.textContent = '♪';
         row.insertBefore(em, row.firstChild);
       }
+      em.setAttribute('aria-label', playing ? 'playing now' : 'in queue');
+      _setAttr(rq, 'aria-label', `${title} — ${playing ? 'playing now' : 'in queue'}`);
+      _setAttr(rq, 'aria-disabled', 'true');
     } else {
       delete row.dataset.queued;
       if (existing) existing.remove();
+      _setAttr(rq, 'aria-label', `Queue ${title}`);
+      if (rq) rq.removeAttribute('aria-disabled');
     }
   }
 
@@ -2627,8 +2649,7 @@
 
   function _restoreSearchView() {
     _albumTracksGen++; _artistAlbumsGen++;
-    if (searchFilter === 'playlist') renderPlaylistTab();
-    else if (lastSearchData) renderSearchResults(lastSearchData);
+    if (lastSearchData) renderSearchResults(lastSearchData);
     else document.getElementById('search-results').innerHTML = '';
     _restoreScroll('search-results', 'search');
   }
@@ -2642,8 +2663,7 @@
     document.querySelectorAll('.filter-tab').forEach(t =>
       t.classList.toggle('active', t.dataset.filter === searchFilter));
     _syncFilterTabAria();
-    if (searchFilter === 'playlist') renderPlaylistTab();
-    else if (lastSearchData) renderSearchResults(lastSearchData);
+    if (lastSearchData) renderSearchResults(lastSearchData);
     else document.getElementById('search-results').innerHTML = '';
     _restoreScroll('search-results', 'search');
   }
@@ -2746,7 +2766,26 @@
   // (incl. guest's BROWSE_VIEWS gate) without new per-page code.
   function _showPane(viewId) {
     const btn = document.querySelector(`.tab[data-view="${viewId}"]`);
-    if (btn) btn.click();
+    if (!btn) return;
+    btn.click();
+    _revealTab(btn);
+  }
+
+  // The guest strip scrolls sideways on a phone; a switch the guest did not
+  // tap (the Spotify-link jump, a rotation) must bring its tab into view.
+  // 'nearest' on both axes keeps the page itself still. On browse tabs the
+  // strip ends in a sticky docked gear that overlays the scrollport's right
+  // edge, exactly where 'nearest' parks the tab, so the strip is nudged by the
+  // overlap (no-op without a dock).
+  function _revealTab(btn) {
+    if (!btn) return;
+    btn.scrollIntoView({ inline: 'nearest', block: 'nearest' });
+    const strip = btn.parentElement;
+    const dock = strip && strip.querySelector('.appearance-tab');
+    if (dock && getComputedStyle(dock).display !== 'none') {
+      const overlap = btn.getBoundingClientRect().right - dock.getBoundingClientRect().left;
+      if (overlap > 0) strip.scrollLeft += overlap;
+    }
   }
 
   async function _resolveArtist(name) {
@@ -4117,42 +4156,62 @@
   const BROAD_MAX_PAGES = 25;
   let _broad = null;
 
-  // ── Playlist tab (Search filter) ──────────────────────────────────────────
+  // ── Playlist tab (browse view) ────────────────────────────────────────────
   // A guest's exported Spotify playlist, shown in its own order with every
   // entry classified against the library: exact rows are ordinary track rows,
   // probable rows carry a small marker, unavailable rows stay in place dimmed
-  // and inert. Playlists live only in this browser (localStorage); the raw
-  // entries are stored and re-matched on every open so availability reflects
-  // the library as it is now. The server never contacts Spotify: a pasted
-  // link is recognised here only, to explain how to export.
+  // and inert. It is a top-level browse view with its own container
+  // (#playlist-list): it renders once per page load on the first activation
+  // and the DOM persists across tab switches, so the loaded rows and the
+  // intake card's state survive a detour through Search (the page resets the
+  // scroll position on a tab switch, as it does for every tab). Playlists live only
+  // in this browser (localStorage); the raw entries are stored and re-matched
+  // on the first render and whenever a playlist is loaded or picked, so a
+  // library rescan is reflected on reload. The server never contacts Spotify:
+  // a pasted link is recognised here only, to explain how to export.
   const _PL_KEY = 'jukeplox.playlists';
   const _PL_SHOWN_KEY = 'jukeplox.playlists.shown';
   const _PL_CAP = 10;
-  // Spotify playlist links the search box recognises: open.spotify.com with an
-  // optional locale segment, the spotify: URI, and spotify.link short links.
-  // Album/track/artist URLs fall through to an ordinary search.
-  const _PL_URL_RE = /^(?:https?:\/\/open\.spotify\.com\/(?:intl-[a-z]{2}(?:-[a-z]{2})?\/)?playlist\/[A-Za-z0-9]{22}(?:[?#].*)?|spotify:playlist:[A-Za-z0-9]{22}|https?:\/\/spotify\.link\/[A-Za-z0-9]+(?:[?#].*)?)$/i;
-  const _PL_GUIDE = 'That\u2019s a Spotify link. Jukeplox can\u2019t read links \u2014 '
+  // Spotify playlist links the search box recognises, bare or inside pasted
+  // text (a share sheet wraps the link in words): open.spotify.com with an
+  // optional locale segment, the spotify: URI, or a spotify.link short link.
+  // No lookbehind, so the regression pin can run the pattern in Python.
+  const _PL_URL_IN_TEXT = /(?:^|[\s(\[])(?:(?:https?:\/\/)?open\.spotify\.com\/(?:intl-[a-z]{2}(?:-[a-z]{2})?\/)?playlist\/[A-Za-z0-9]{22}(?:[?#]\S*)?|spotify:playlist:[A-Za-z0-9]{22}|https?:\/\/spotify\.link\/[A-Za-z0-9]+(?:[?#]\S*)?)(?![A-Za-z0-9])/i;
+  // Matched rows cached per playlist against the catalog version (stamp plus
+  // pattern-rules digest): a reload or a picker switch opens instantly; a
+  // rescan, a rule save or a same-name re-upload re-matches.
+  const _PL_MATCH_KEY = 'jukeplox.playlists.matches';
+  const _PL_MATCH_CAP = 3;
+  const _PL_CHUNK = 25;           // rows per match request
+  const _PL_GUIDE = 'That looks like a Spotify link. Jukeplox can\u2019t read links \u2014 '
     + 'upload an export of the playlist instead.';
+  const _PL_LEAD = 'Upload a playlist export to see which of its tracks are here, in order, ready to queue. '
+    + 'It stays on this device; Jukeplox never contacts Spotify.';
   let _plGen = 0;
-  let _plPrevFilter = 'all';
+  let _plRendered = false;        // first render started; paints are gated on this, not on visibility
   let _plLoading = new Map();
   let _plRows = null;
   let _plSummaryEl = null;
   let _plShowGuide = false;
+  let _plUndoKey = null;          // playlist key whose Undo toast is pending, if any
   let _plAddAllBusy = false;      // a bulk add is in flight; rebuilt buttons stay disabled
   let _plJustAdded = 0;           // count from the last bulk add, shown until the next render
   let _nowPlayingId = null;       // the current track is not "available" to add again
+  let _plPartial = null;          // rows matched so far when a chunk failed, so Retry resumes
+
+  // localStorage lists: a missing, corrupt or over-quota store is simply empty
+  // (private mode: this device forgets on reload).
+  function _lsList(key) {
+    try { const v = JSON.parse(localStorage.getItem(key)); return Array.isArray(v) ? v : []; }
+    catch { return []; }
+  }
+  function _lsWrite(key, list) {
+    try { localStorage.setItem(key, JSON.stringify(list)); } catch { /* as above */ }
+  }
 
   const _playlistStore = {
-    load() {
-      try { const v = JSON.parse(localStorage.getItem(_PL_KEY)); return Array.isArray(v) ? v : []; }
-      catch { return []; }
-    },
-    _write(list) {
-      try { localStorage.setItem(_PL_KEY, JSON.stringify(list)); }
-      catch { /* private mode / quota: this device simply forgets on reload */ }
-    },
+    load() { return _lsList(_PL_KEY); },
+    _write(list) { _lsWrite(_PL_KEY, list); },
     keyFor(name) { return (name || '').trim().toLowerCase().replace(/\s+/g, ' ') || 'playlist'; },
     // A playlist with the same normalised name replaces the earlier copy; the
     // ten most recent are kept and the oldest evicted.
@@ -4161,10 +4220,31 @@
       const list = this.load().filter(p => p.key !== key);
       list.unshift({ key, name, loaded_at: Date.now(), truncated: !!truncated, entries });
       this._write(list.slice(0, _PL_CAP));
-      return key;
+      return { key, evicted: list.slice(_PL_CAP) };
     },
     shown() { try { return localStorage.getItem(_PL_SHOWN_KEY) || ''; } catch { return ''; } },
     setShown(key) { try { localStorage.setItem(_PL_SHOWN_KEY, key); } catch { /* as above */ } },
+    // Remove returns what it took and where it sat, so an undo can put it back.
+    remove(key) {
+      const list = this.load();
+      const index = list.findIndex(p => p.key === key);
+      if (index < 0) return null;
+      const [entry] = list.splice(index, 1);
+      this._write(list);
+      return { entry, index };
+    },
+    // Back at its old index without re-sorting; the cap still applies, so an
+    // undo after an intervening load evicts the oldest as any save would
+    // (reported, like save). A newer upload under the same name wins: the
+    // undo then does nothing rather than resurrect the stale copy.
+    restore(entry, index) {
+      const current = this.load();
+      if (current.some(p => p.key === entry.key && p.loaded_at > entry.loaded_at)) return { restored: false, evicted: [] };
+      const list = current.filter(p => p.key !== entry.key);
+      list.splice(Math.min(index, list.length), 0, entry);
+      this._write(list.slice(0, _PL_CAP));
+      return { restored: true, evicted: list.slice(_PL_CAP) };
+    },
     // The loaded lists plus which one is shown: the remembered key when it
     // still exists, else the most recently loaded.
     resolve() {
@@ -4175,6 +4255,22 @@
     },
   };
 
+  const _matchCache = {
+    load() { return _lsList(_PL_MATCH_KEY); },
+    _write(list) { _lsWrite(_PL_MATCH_KEY, list); },
+    // A hit needs the same catalog stamp AND the same loaded_at: a rescan
+    // changes the first, a same-name re-upload refreshes the second.
+    get(key, version, loaded_at) {
+      const e = this.load().find(x => x.key === key);
+      return (e && e.version === version && e.loaded_at === loaded_at && Array.isArray(e.rows)) ? e.rows : null;
+    },
+    put(key, version, loaded_at, rows) {
+      const list = this.load().filter(x => x.key !== key);
+      list.unshift({ key, version, loaded_at, rows });
+      this._write(list.slice(0, _PL_MATCH_CAP));
+    },
+  };
+
   function _plBulkAllowed() {
     return _config.authMode === 'admin' || !!_config.guestBulkAdd;
   }
@@ -4182,89 +4278,141 @@
   async function renderPlaylistTab() {
     const gen = ++_plGen;
     _plJustAdded = 0;
-    _searchRenderGen++;
-    if (_searchStyleView) _searchStyleView.cancel();
-    _cancelTagDrill();
-    _teardownBroadTier();
-    const el = document.getElementById('search-results');
+    const el = document.getElementById('playlist-list');
     if (!el) return;
+    _plRendered = true;
     el.innerHTML = '';
     _plRows = null;
     _plSummaryEl = null;
 
     const { lists, shownKey, shown } = _playlistStore.resolve();
 
-    if (lists.length || _plLoading.size) el.appendChild(_plPickerRow(lists, shownKey));
+    // The header holds the picker and the summary; with nothing loaded there
+    // is nothing to pin, so it is hidden rather than left as an empty band.
+    const head = document.createElement('div');
+    head.className = 'pl-sticky';
+    head.hidden = !(lists.length || _plLoading.size);
+    if (!head.hidden) head.appendChild(_plPickerRow(lists, shownKey));
+    const summary = document.createElement('div');
+    summary.className = 'pl-summary';
+    summary.hidden = !shown;
+    summary.innerHTML = '<span class="pl-count"></span><span class="pl-bulk-slot"></span>';
+    head.appendChild(summary);
+    el.appendChild(head);
     const card = _plIntakeCard(!lists.length || _plShowGuide);
     if (_plShowGuide) { _plApplyLinkGuide(card); _plShowGuide = false; }
     el.appendChild(card);
     const addBtn = el.querySelector('.pl-add');
     if (addBtn) addBtn.setAttribute('aria-expanded', card.hidden ? 'false' : 'true');
-
-    const summary = document.createElement('div');
-    summary.className = 'pl-summary';
-    summary.innerHTML = '<span class="pl-count"></span><span class="pl-bulk-slot"></span>';
-    el.appendChild(summary);
     const host = document.createElement('div');
     host.className = 'pl-rows';
     el.appendChild(host);
     if (!shown) return;
 
-    host.innerHTML = '<div class="loading">Matching against the library…</div>';
-    let rows = null;
-    try {
-      const npReq = _api('GET', '/api/now-playing').catch(() => [0, null]);
-      const [status, body] = await _api('POST', '/api/playlist/match', { entries: shown.entries });
-      if (status === 200 && body && Array.isArray(body.rows)) rows = body.rows;
-      const np = await npReq;
-      if (np && np[0] === 200 && np[1]) _nowPlayingId = np[1].track_id || null;
-    } catch (_) { rows = null; }
+    // The catalog stamp decides whether the cached rows still stand.
+    let version = null;
+    try { const [vs, vb] = await _api('GET', '/api/scan-status'); if (vs === 200 && vb) version = vb.catalog_version || null; }
+    catch (_) { version = null; }
     if (gen !== _plGen) return;
-    host.innerHTML = '';
-    if (!rows) {
-      const err = document.createElement('div');
-      err.className = 'loading';
-      err.textContent = 'Can’t reach the jukebox right now. ';
-      const retry = document.createElement('button');
-      retry.type = 'button';
-      retry.className = 'pl-retry';
-      retry.textContent = 'Retry';
-      retry.addEventListener('click', () => renderPlaylistTab());
-      err.appendChild(retry);
-      host.appendChild(err);
-      return;
+    let rows = _matchCache.get(shown.key, version, shown.loaded_at);
+
+    if (rows) {
+      _plPaintRows(host, rows);
+    } else {
+      // Chunked so rows appear as they match; a failed chunk keeps what landed
+      // and Retry resumes from it. Nothing is cached until the last chunk, and
+      // not then if a rescan changed the stamp mid-match.
+      const resume = _plPartial && _plPartial.key === shown.key && _plPartial.loaded_at === shown.loaded_at
+        && _plPartial.version === version ? _plPartial : null;
+      rows = resume ? resume.rows.slice() : [];
+      const total = shown.entries.length;
+      const progress = document.createElement('div');
+      progress.className = 'pl-progress';
+      progress.innerHTML = '<div class="pl-progress-text"><span class="pl-progress-count"></span>'
+        + '<small>first time for this playlist</small></div><div class="pl-progress-bar"><i></i></div>';
+      host.appendChild(progress);
+      const count = progress.querySelector('.pl-progress-count');
+      const bar = progress.querySelector('.pl-progress-bar i');
+      summary.querySelector('.pl-count').textContent = 'Matching…';
+      const rowsHost = document.createElement('div');
+      host.appendChild(rowsHost);
+      const paint = (from) => {
+        _plPaintRows(rowsHost, rows.slice(from));
+        count.innerHTML = `Matched <b>${rows.length} of ${total}</b>…`;
+        bar.style.width = total ? `${Math.round(100 * rows.length / total)}%` : '0%';
+      };
+      if (_plBulkAllowed()) {
+        const wait = document.createElement('button');
+        wait.type = 'button'; wait.className = 'pl-addall jp-pill jp-pill-accent'; wait.disabled = true; wait.textContent = 'Matching…';
+        summary.querySelector('.pl-bulk-slot').appendChild(wait);
+      }
+      paint(0);
+      let failed = false, stampMoved = false;
+      for (let i = rows.length; i < total; i += _PL_CHUNK) {
+        let chunk = null;
+        try {
+          const [status, body] = await _api('POST', '/api/playlist/match', { entries: shown.entries.slice(i, i + _PL_CHUNK) });
+          if (status === 200 && body && Array.isArray(body.rows)) {
+            chunk = body.rows;
+            if ((body.catalog_version || null) !== version) stampMoved = true;
+          }
+        } catch (_) { chunk = null; }
+        // A switch or an undo mid-match keeps what landed for when this
+        // playlist comes back, the same way a failed chunk does.
+        if (gen !== _plGen) _plPartial = { key: shown.key, loaded_at: shown.loaded_at, version, rows };
+        if (gen !== _plGen) return;
+        if (!chunk) { failed = true; break; }
+        const before = rows.length;
+        rows.push(...chunk);
+        paint(before);
+      }
+      if (failed) {
+        _plPartial = { key: shown.key, loaded_at: shown.loaded_at, version, rows };
+        const slot = summary.querySelector('.pl-bulk-slot');
+        if (slot) slot.innerHTML = '';   // nothing is matching any more
+        count.innerHTML = `Matched <b>${rows.length} of ${total}</b> — couldn’t finish. `;
+        progress.querySelector('small').textContent = 'Retry picks up where it stopped';
+        summary.querySelector('.pl-count').textContent = '';
+        const retry = document.createElement('button');
+        retry.type = 'button';
+        retry.className = 'pl-retry jp-pill';
+        retry.textContent = 'Retry';
+        retry.addEventListener('click', () => renderPlaylistTab());
+        count.appendChild(retry);
+        return;
+      }
+      _plPartial = null;
+      if (!stampMoved) _matchCache.put(shown.key, version, shown.loaded_at, rows);
+      progress.remove();
     }
     _plRows = rows;
     _plSummaryEl = summary;
     const available = rows.filter(r => r.track_id).length;
     summary.querySelector('.pl-count').innerHTML =
-      `<b>${available} of ${rows.length}</b> in the library`
-      + (shown.truncated ? '<span class="pl-cut">Cut at the first 1,000 tracks — upload a shorter export for the rest.</span>' : '');
-    _playlistRedecorateBulk();
-    const frag = document.createDocumentFragment();
-    rows.forEach(r => frag.appendChild(_playlistRow(r)));
-    host.appendChild(frag);
+      `<b>${available.toLocaleString()} of ${rows.length.toLocaleString()}</b> in the library`
+      + (shown.truncated ? `<span class="pl-cut">Cut at the first ${(1000).toLocaleString()} tracks — upload a shorter export for the rest.</span>` : '');
+    _redecorateQueued();
   }
 
   function _plPickerRow(lists, shownKey) {
-    const opts = lists.map(p => [p.key, p.name]);
+    const opts = lists.map(p => [p.key, p.name, false, { label: `Remove ${p.name}`, onAction: (k, via) => _plRemove(k, via) }]);
     _plLoading.forEach((name, key) => opts.push([key, name + ' …', true]));
     const shownName = (lists.find(p => p.key === shownKey) || {}).name || '';
     const row = createSortControl({
       id: 'pl-picker', label: 'Playlist:', ariaLabel: 'Playlist: ' + shownName,
-      options: opts, value: shownKey,
+      options: opts, value: shownKey, wrapLabels: true,
       onChange: (k) => { _playlistStore.setShown(k); renderPlaylistTab(); },
     });
     row.classList.add('pl-picker');
     const add = document.createElement('button');
     add.type = 'button';
-    add.className = 'pl-add';
+    add.className = 'pl-add jp-pill';
     add.innerHTML = '<span aria-hidden="true">＋</span> Load';
     add.title = 'Load another playlist';
     add.setAttribute('aria-expanded', 'false');
     add.addEventListener('click', (e) => {
       e.stopPropagation();
-      const card = document.querySelector('#search-results .pl-intake');
+      const card = document.querySelector('#playlist-list .pl-intake');
       if (!card) return;
       card.hidden = !card.hidden;
       add.setAttribute('aria-expanded', card.hidden ? 'false' : 'true');
@@ -4274,14 +4422,58 @@
     return row;
   }
 
+  function _plPaintRows(target, list) {
+    const frag = document.createDocumentFragment();
+    list.forEach(r => frag.appendChild(_playlistRow(r)));
+    target.appendChild(frag);
+  }
+
   function _plRefreshPicker() {
-    const el = document.getElementById('search-results');
-    if (!el || searchFilter !== 'playlist') return;
+    const el = document.getElementById('playlist-list');
+    if (!el || !_plRendered) return;
     const { lists, shownKey } = _playlistStore.resolve();
     const old = el.querySelector('.pl-picker');
-    if (!lists.length && !_plLoading.size) { if (old) old.remove(); return; }
+    let head = el.querySelector(':scope > .pl-sticky');
+    if (!lists.length && !_plLoading.size) { if (old) old.remove(); if (head) head.hidden = true; return; }
     const fresh = _plPickerRow(lists, shownKey);
-    if (old) old.replaceWith(fresh); else el.prepend(fresh);
+    if (old) { old.replaceWith(fresh); return; }
+    // The picker belongs in the sticky header above the intake card and rows.
+    if (!head) { head = document.createElement('div'); head.className = 'pl-sticky'; el.insertBefore(head, el.firstChild); }
+    head.hidden = false;
+    head.insertBefore(fresh, head.firstChild);
+  }
+
+  // Remove a loaded playlist from the device with an undo. Removing the shown
+  // one shows the next (or the intake state when none remain); removing another
+  // only refreshes the picker. A second removal replaces the pending toast.
+  function _plRemove(key, via) {
+    const wasShown = _playlistStore.resolve().shownKey === key;
+    const taken = _playlistStore.remove(key);
+    if (!taken) return;
+    // The repaint replaces the picker (and the focused trigger with it), so a
+    // keyboard removal moves focus on deliberately: to the Undo button, else to
+    // the new picker trigger, else to the file input the tab falls back to. The
+    // picker says how it was triggered; a tapped ✕ also holds focus, so the
+    // active element cannot tell the two apart.
+    const fromKeyboard = !!(via && via.keyboard);
+    const repaint = () => { if (wasShown) renderPlaylistTab(); else _plRefreshPicker(); };
+    repaint();
+    _plUndoKey = key;
+    const undo = _plActionToast(`Removed “${taken.entry.name}”`, 'Undo', () => {
+      _plUndoKey = null;
+      const { restored, evicted } = _playlistStore.restore(taken.entry, taken.index);
+      if (!restored) return;   // a newer upload of the same name is already here
+      if (wasShown) _playlistStore.setShown(key);
+      repaint();
+      if (evicted.length) _config.toast(_plEvictedMsg(evicted));
+      const t = document.querySelector('.pl-picker .jp-sortctl-trigger');
+      if (t) t.focus();
+    });
+    if (fromKeyboard) {
+      const next = undo || document.querySelector('.pl-picker .jp-sortctl-trigger')
+        || document.querySelector('#playlist-list .pl-intake input[type=file]');
+      if (next) next.focus();
+    }
   }
 
   function _plIntakeCard(open) {
@@ -4289,15 +4481,14 @@
     card.className = 'pl-intake';
     card.hidden = !open;
     card.innerHTML = '<div class="pl-intake-title">Load a Spotify playlist</div>'
-      + '<p class="pl-guide pl-lead">Upload a playlist export to see which of its tracks are here, in order, ready to queue. '
-      + 'It stays on this device; Jukeplox never contacts Spotify.</p>'
+      + '<p class="pl-guide pl-lead">' + _PL_LEAD + '</p>'
       + '<label class="pl-file"><input type="file" accept=".csv,.json,text/csv,application/json">'
       + '<span class="pl-file-btn">Load playlist file</span></label>'
+      + '<div class="pl-msg" role="status" aria-live="polite"></div>'
       + '<details class="pl-how"><summary>How do I get an export?</summary>'
       + '<p class="pl-guide"><b>Exportify</b> (exportify.net) on your phone: sign in, pick the playlist, tap Export, then upload the CSV here.</p>'
       + '<p class="pl-guide"><b>Spotify’s data download</b> (Account → Privacy → Download your data) arrives by email in a few days; upload its Playlist1.json.</p>'
       + '</details>'
-      + '<div class="pl-msg" role="status" aria-live="polite"></div>'
       + '<div class="pl-chooser" hidden></div>';
     const input = card.querySelector('input[type=file]');
     input.addEventListener('change', () => {
@@ -4345,17 +4536,29 @@
     _plLoadParsed(body.playlists[0]);
   }
 
+  // The ten-playlist cap evicts the oldest; the guest is told which one went.
+  function _plEvictedMsg(evicted) {
+    return evicted.length === 1
+      ? `Removed the oldest, “${evicted[0].name}”, to keep ten`
+      : `Removed the ${evicted.length} oldest to keep ten`;
+  }
+
   function _plLoadParsed(p) {
     const entries = (p.entries || []).map(e => ({
       title: e.title, artist: e.artist, artists: e.artists || [],
       primary_artist: e.primary_artist, album: e.album, duration_ms: e.duration_ms,
     }));
     const replacing = _playlistStore.load().some(x => x.key === _playlistStore.keyFor(p.name));
-    const key = _playlistStore.save(p.name, entries, p.truncated);
-    if (replacing && _config.toast) _config.toast(`Replaced the earlier “${p.name}”`);
+    const { key, evicted } = _playlistStore.save(p.name, entries, p.truncated);
+    if (replacing) _config.toast(`Replaced the earlier “${p.name}”`);
+    else if (evicted.length) _config.toast(_plEvictedMsg(evicted));
+    else if (_plUndoKey === key) _config.toast(`Loaded “${p.name}”`);   // supersedes the pending Undo
+    _plUndoKey = null;
     _playlistStore.setShown(key);
-    // Stored either way; painted only if the guest is still on the tab.
-    if (searchFilter === 'playlist') renderPlaylistTab();
+    // Stored either way; painted whenever the view has rendered, visible or
+    // not — the container is private and persistent, so an upload that lands
+    // after the guest switched tabs is waiting for them when they come back.
+    if (_plRendered) renderPlaylistTab();
   }
 
   function _plShowChooser(card, lists) {
@@ -4382,11 +4585,18 @@
   // Exact and probable rows are ordinary track rows (tap queues, kebab
   // navigates); the probable marker and the "in playlist as" line are added
   // after the row is built, the way Most Played prepends its count.
+  // "Queen & David Bowie" and "Queen, David Bowie" name the same people: the
+  // separators and case are folded before the two artist strings are compared.
+  function _plSameArtist(a, b) {
+    const fold = (x) => (x || '').toLowerCase().replace(/\s*(?:&|\+|\band\b|,|;|\/)\s*/g, ',').replace(/\s+/g, ' ').replace(/\.+$/, '').trim();
+    return fold(a) === fold(b);
+  }
+
   function _playlistRow(r) {
     if (r.state === 'unavailable' || !r.track_id) return _playlistUnavailableRow(r);
     const track = {
       track_id: r.track_id, id: r.track_id, title: r.title, artist: r.artist,
-      album: r.album, duration_ms: r.duration_ms, plex_held: r.plex_held,
+      album: r.album, album_id: r.album_id, duration_ms: r.duration_ms, plex_held: r.plex_held,
     };
     const row = makeTrackRow(track, { playlist: true });
     row.classList.add(r.state === 'probable' ? 'pl-probable' : 'pl-exact');
@@ -4399,11 +4609,11 @@
       pill.title = 'Closest match in the library; this version will play';
       (info.querySelector('.list-title') || info).appendChild(pill);
       const differs = (r.entry_title && r.entry_title !== r.title)
-        || (r.entry_artist && r.entry_artist !== r.artist);
+        || (r.entry_artist && !_plSameArtist(r.entry_artist, r.artist));
       if (differs) {
         const from = document.createElement('div');
         from.className = 'pl-from';
-        const sameArtist = !r.entry_artist || r.entry_artist === r.artist;
+        const sameArtist = !r.entry_artist || _plSameArtist(r.entry_artist, r.artist);
         const et = r.entry_title || '', ct = r.title || '';
         const extends_ = ct && et.toLowerCase().startsWith(ct.toLowerCase());
         const rest = extends_ ? et.slice(ct.length).replace(/^[\s\-\u2013\u2014:(\[]+/, '').replace(/[)\]]+$/, '') : '';
@@ -4443,10 +4653,11 @@
     const pending = playable.filter(id => !_queuedIds.has(id) && id !== _nowPlayingId);
     const btn = document.createElement('button');
     btn.type = 'button';
-    btn.className = 'pl-addall';
-    if (!playable.length) { btn.textContent = 'Nothing to add'; btn.disabled = true; }
+    btn.className = 'pl-addall jp-pill jp-pill-accent';
+    if (_plAddAllBusy) { btn.textContent = 'Adding…'; btn.disabled = true; }   // a queue push mid-batch must not flash "All queued"
+    else if (!playable.length) { btn.textContent = 'Nothing to add'; btn.disabled = true; }
     else if (!pending.length) { btn.textContent = _plJustAdded ? `✓ Added ${_plJustAdded}` : 'All queued'; btn.disabled = true; }
-    else { btn.textContent = pending.length === 1 ? 'Add the 1 available' : `Add all ${pending.length} available`; btn.disabled = _plAddAllBusy; }
+    else { btn.textContent = `Add ${pending.length.toLocaleString()}/${_plRows.length.toLocaleString()} tracks`; btn.disabled = false; }
     btn.addEventListener('click', (e) => {
       e.stopPropagation();
       _playlistAddAll(btn, pending);
@@ -4472,7 +4683,7 @@
     finally { _plAddAllBusy = false; }
     if (status === 423) _config.toast('Queuing is paused by the host');
     else if (status === 403 && data && data.detail === 'bulk_add_disabled') {
-      _config.toast('The host turned off Add all');
+      _config.toast('The host turned off adding a whole playlist');
       _config.guestBulkAdd = false;
     }
     else if (status === 409 && data && data.detail === 'output_source_lock') _config.toast(_SOURCE_LOCK_MSG);
@@ -4501,34 +4712,62 @@
     const how = card.querySelector('.pl-how');
     if (how) how.open = true;
     card.hidden = false;
-    const addBtn = document.querySelector('#search-results .pl-add');
+    const addBtn = document.querySelector('#playlist-list .pl-add');
     if (addBtn) addBtn.setAttribute('aria-expanded', 'true');
   }
 
+  // The link message is transient: once the guest has left the tab and come
+  // back, the card reads normally again, and collapses if playlists are loaded
+  // (the paste opened it; the guest did not). Open/collapsed state the guest
+  // set by hand is untouched because the lead class marks only the paste.
+  function _plClearLinkGuide(card) {
+    const lead = card.querySelector('.pl-lead');
+    if (!lead || !lead.classList.contains('pl-lead-link')) return;
+    lead.textContent = _PL_LEAD;
+    lead.classList.remove('pl-lead-link');
+    const how = card.querySelector('.pl-how');
+    if (how) how.open = false;
+    if (_playlistStore.load().length) {
+      card.hidden = true;
+      const addBtn = document.querySelector('#playlist-list .pl-add');
+      if (addBtn) addBtn.setAttribute('aria-expanded', 'false');
+    }
+  }
+
+  // The search box lives inside the Search view, so a paste can never happen
+  // while the Playlist view is showing: one path. The guide request is
+  // consumed by renderPlaylistTab on a first visit, or by the activateView
+  // branch on a later one (the card already exists, so it is updated in place).
   function _playlistRouteLink(input) {
     input.value = '';
     input.dispatchEvent(new Event('input', { bubbles: true }));
-    // Already on the tab with a card in place: update it where it stands, so a
-    // reflex paste never blanks the playlist the guest was reading.
-    const card = searchFilter === 'playlist' ? document.querySelector('#search-results .pl-intake') : null;
-    if (card) { _plApplyLinkGuide(card); card.scrollIntoView({ block: 'nearest' }); return; }
     _plShowGuide = true;
-    const tab = document.querySelector('.filter-tab[data-filter="playlist"]');
-    if (tab) tab.click(); else renderPlaylistTab();
+    _showPane('playlist-view');
+  }
+
+  // Hidden for this viewer (the host's Playlist tab switch, guests only): the
+  // tab is display:none after /api/appearance resolves, and a pasted link is
+  // then plain text — ordinary search, no jump to a view with no tab.
+  function _plTabReachable() {
+    const tab = document.querySelector('.tab[data-view="playlist-view"]');
+    return !!tab && getComputedStyle(tab).display !== 'none';
+  }
+
+  // One action toast for the module (neither page has one): a status line with
+  // a real button, about eight seconds, paused while hovered or focused, and
+  // replaced outright by the next call. Sits low and centred, clear of the
+  // docked gear and the micro-bar.
+  // The undo toast is the page's own toast with an action (one slot per page,
+  // bottom-centre on the guest page, bottom-right on admin): neither page has
+  // a second one. Returns the action button so a keyboard removal can focus it.
+  function _plActionToast(text, label, onAction) {
+    return _config.toast ? (_config.toast(text, { action: { label, onAction } }) || null) : null;
   }
 
   // The filter strip is a tablist on both pages: aria-selected follows .active.
   function _syncFilterTabAria() {
     document.querySelectorAll('.filter-tab').forEach(t =>
       t.setAttribute('aria-selected', t.classList.contains('active') ? 'true' : 'false'));
-  }
-
-  function _playlistLeaveForSearch() {
-    _plGen++;
-    searchFilter = _plPrevFilter === 'playlist' ? 'all' : _plPrevFilter;
-    document.querySelectorAll('.filter-tab').forEach(t =>
-      t.classList.toggle('active', t.dataset.filter === searchFilter));
-    _syncFilterTabAria();
   }
 
   function _wireSearch() {
@@ -4545,19 +4784,8 @@
         document.querySelectorAll('.filter-tab').forEach(t => t.classList.remove('active'));
         tab.classList.add('active');
         _syncFilterTabAria();
-        const prevFilter = searchFilter;
         searchFilter = nextFilter;
-        if (nextFilter === 'playlist') {
-          if (prevFilter !== 'playlist') _plPrevFilter = prevFilter;
-          // A pending debounce or in-flight search must not paint over the tab.
-          clearTimeout(searchTimer);
-          if (searchAbortController) { searchAbortController.abort(); searchAbortController = null; }
-          renderPlaylistTab();
-        } else if (lastSearchData) renderSearchResults(lastSearchData);
-        else if (prevFilter === 'playlist') {
-          _plGen++;
-          document.getElementById('search-results').innerHTML = '';
-        }
+        if (lastSearchData) renderSearchResults(lastSearchData);
         const inOwner = _scrollOwner(document.getElementById('search-results'));
         if (inOwner) inOwner.scrollTop = _searchTabScroll[nextFilter] || 0;
       });
@@ -4575,12 +4803,7 @@
       syncSearchClear();
       clearTimeout(searchTimer);
       const q = e.target.value.trim();
-      if (q && _PL_URL_RE.test(q)) { _playlistRouteLink(input); return; }
-      if (!q && searchFilter === 'playlist') {
-        if (searchAbortController) { searchAbortController.abort(); searchAbortController = null; }
-        return;
-      }
-      if (q && searchFilter === 'playlist') _playlistLeaveForSearch();
+      if (q && _PL_URL_IN_TEXT.test(q) && _plTabReachable()) { _playlistRouteLink(input); return; }
       if (!q) {
         // Input clear rebuilds the container outside renderSearchResults —
         // cancel any in-flight drill-in fetch so it can't append stale rows.
@@ -4671,7 +4894,6 @@
     // (the scan-status probe only feeds the tracks-empty hint; it must not veto a
     // drill the user started after the tab tap). Code-review race fix.
     if (_tagDrillGen !== tagGenAtEntry) return;
-    if (searchFilter === 'playlist') { renderPlaylistTab(); return; }
     // Single chokepoint for every #search-results rebuild (new query,
     // filter-tab tap, back-from-drill-in): bump the search drill-ins'
     // generations FIRST so an in-flight style-albums OR tag-tracks fetch bails
@@ -5457,11 +5679,12 @@
   // ── Browse facet visibility (2026-06-26 ratings-and-tags plan U8) ───────────
   // The toggleable tabs → their tab's data-view. Search/Artists/Albums/Now are
   // never toggleable. display:none removes a flex child with no gap (R14). The
-  // five Browse facets default ON (visible until hidden); Radio defaults OFF
-  // (opt-in, mirrors guest_radio_control) — see _applyTabVisibility.
+  // default-on facets stay visible until hidden; Radio defaults OFF (opt-in,
+  // mirrors guest_radio_control) — see _applyTabVisibility.
   const _FACET_VIEW = {
     genre: 'genres-view', years: 'years-view', mostplayed: 'mostplayed-view',
     recentlyadded: 'recentlyadded-view', highestrated: 'highestrated-view',
+    playlist: 'playlist-view',
     radio: 'radio-view',
   };
 
@@ -5496,6 +5719,19 @@
     else if (viewId === 'mostplayed-view') loadMostPlayed();
     else if (viewId === 'recentlyadded-view') loadRecentlyAdded();
     else if (viewId === 'highestrated-view') loadHighestRated();
+    else if (viewId === 'playlist-view') {
+      // Render once per page load; the DOM persists while hidden. A later
+      // activation only consumes a pending link-guide request from the search
+      // box — the bulk count is kept current by the queue / now-playing /
+      // visibility pushes, which decorate the persisted rows directly.
+      if (!_plRendered) renderPlaylistTab();
+      else {
+        const card = document.querySelector('#playlist-list .pl-intake');
+        if (card && _plShowGuide) { _plApplyLinkGuide(card); card.scrollIntoView({ block: 'nearest' }); }
+        else if (card) _plClearLinkGuide(card);
+        _plShowGuide = false;
+      }
+    }
     else if (viewId === 'radio-view') loadRadio();
   }
 
@@ -5535,6 +5771,32 @@
     // pushed by each page from queue_changed + the queue-GET snapshot.
     _ensureQueueStyles();
     _ensureQueueLiveRegion();
+    // A rotation leaves the active tab wherever the strip happened to be;
+    // re-reveal it once the resize settles. Only a WIDTH change counts: a
+    // mobile URL bar collapsing during a scroll fires resize too, and must not
+    // yank a strip the guest scrolled by hand.
+    // A tapped tab at the strip's right edge sits under the docked gear until
+    // revealed; the dock appears with the view switch, so the nudge waits a frame.
+    const _strip = document.getElementById('tabs');
+    if (_strip) _strip.addEventListener('click', (e) => {
+      const t = e.target.closest('.tab');
+      if (t) requestAnimationFrame(() => _revealTab(t));
+    });
+    let _lastWidth = window.innerWidth, _revealTimer = null;
+    window.addEventListener('resize', () => {
+      clearTimeout(_revealTimer);
+      _revealTimer = setTimeout(() => {
+        if (window.innerWidth === _lastWidth) return;
+        _lastWidth = window.innerWidth;
+        const strip = document.getElementById('tabs');
+        if (strip && strip.scrollWidth > strip.clientWidth) _revealTab(strip.querySelector('.tab.active'));
+      }, 150);
+    });
+    // Hydrate the playing track once so a reload mid-song marks its row. A
+    // now-playing push that lands first is newer than this answer, so it wins.
+    _api('GET', '/api/now-playing').then(([status, d]) => {
+      if (status === 200 && d && _nowPlayingId === null) { _nowPlayingId = d.track_id || null; _redecorateQueued(); }
+    }).catch(() => {});
     return {
       activateView,
       // Queue membership push (added-to-queue plan): both pages call this from
@@ -5554,7 +5816,7 @@
       // nor addable, so the bulk count leaves it out.
       applyNowPlaying: (trackId) => {
         _nowPlayingId = trackId || null;
-        _playlistRedecorateBulk();
+        _redecorateQueued();
       },
       // Guest visibility + facet tab gating (2026-06-26 plan U8). Pushed by
       // mountAppearance after the /api/appearance fetch; no-ops the hiding for

@@ -105,6 +105,19 @@ async def _catalog_id(title, artist):
 
 # ── exact tier ───────────────────────────────────────────────────────────────
 
+async def test_matched_rows_carry_the_catalog_album_id(db):
+    """The row kebab's "Go to album" needs the album identity; the catalog row
+    already selects it, so a matched row passes it through. An unavailable
+    row has no album to go to."""
+    await _seed([_t("t1", "Glass Coast", "Mira Solano", album="Tidelines", dur=198000)])
+    row = await _one({"title": "Glass Coast", "artist": "Mira Solano"})
+    assert row["state"] == match.EXACT
+    cat = await store.find_tracks_by_identity(browse_base_key("Glass Coast"), browse_base_key("Mira Solano"))
+    assert row["album_id"] == cat[0]["album_identity"] and row["album_id"]
+    gone = await _one({"title": "Nothing Here", "artist": "Nobody"})
+    assert gone["state"] == match.UNAVAILABLE and "album_id" not in gone
+
+
 async def test_exact_match_via_identity_index(db):
     await _seed([_t("t1", "Satellite Heart", "Dune Radio", dur=241000)])
     row = await _one({"title": "Satellite Heart", "artist": "Dune Radio", "duration_ms": 241000})

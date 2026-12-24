@@ -563,7 +563,14 @@ function _ensureSortControlStyles() {
     .jp-sortctl-pop.jp-rt{left:auto;right:0}
     .jp-sortctl-item{display:flex;align-items:center;justify-content:space-between;gap:.6rem;
       padding:.5rem .55rem;font-size:.82rem;color:var(--text);border-radius:7px;cursor:pointer;
-      white-space:nowrap}
+      white-space:nowrap;min-height:44px;box-sizing:border-box}
+    .jp-sortctl-item.jp-sortctl-wrap-labels span:first-child{white-space:normal;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+    .jp-sortctl-act{position:relative;flex-shrink:0;width:28px;height:28px;padding:0;margin-left:6px;
+      display:inline-flex;align-items:center;justify-content:center;font-size:.75rem;line-height:1;
+      background:transparent;border:1px solid var(--border);color:var(--muted);border-radius:50%;cursor:pointer}
+    .jp-sortctl-act::before{content:"";position:absolute;top:-8px;bottom:-8px;left:-8px;right:-8px}
+    .jp-sortctl-act:hover,.jp-sortctl-act:focus-visible{color:var(--danger);border-color:var(--danger)}
+    .jp-sortctl-act:focus-visible{outline:2px solid var(--danger);outline-offset:2px}
     .jp-sortctl-item:hover,.jp-sortctl-item.jp-active{background:var(--surface2)}
     .jp-sortctl-item[aria-selected="true"]{background:var(--accent-dim);color:var(--accent-ui);font-weight:600}
     .jp-sortctl-check{opacity:0;color:var(--accent-ui);font-size:.8rem}
@@ -573,7 +580,7 @@ function _ensureSortControlStyles() {
   document.head.appendChild(style);
 }
 
-function createSortControl({ id, options, value, onChange, label, ariaLabel }) {
+function createSortControl({ id, options, value, onChange, label, ariaLabel, wrapLabels }) {
   _ensureSortControlStyles();
   const opts = options || [];
   let current = (value != null && opts.some(([v]) => v === value)) ? value : (opts[0] && opts[0][0]);
@@ -609,9 +616,9 @@ function createSortControl({ id, options, value, onChange, label, ariaLabel }) {
   pop.setAttribute('role', 'listbox');
   pop.hidden = true;
 
-  const itemEls = opts.map(([v, l, disabled], i) => {
+  const itemEls = opts.map(([v, l, disabled, action], i) => {
     const it = document.createElement('div');
-    it.className = 'jp-sortctl-item';
+    it.className = 'jp-sortctl-item' + (wrapLabels ? ' jp-sortctl-wrap-labels' : '');
     it.id = id + '-opt-' + i;
     it.setAttribute('role', 'option');
     it.setAttribute('aria-selected', v === current ? 'true' : 'false');
@@ -620,6 +627,21 @@ function createSortControl({ id, options, value, onChange, label, ariaLabel }) {
     if (disabled) it.setAttribute('aria-disabled', 'true');
     it.dataset.value = v;
     it.innerHTML = `<span>${_esc(l)}</span><span class="jp-sortctl-check" aria-hidden="true">✓</span>`;
+    // Optional 4th tuple element { label, onAction } adds a per-option action
+    // button (e.g. remove); it never selects the option. onAction receives
+    // { keyboard } so the caller knows whether to move focus afterwards.
+    if (action && action.onAction) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'jp-sortctl-act';
+      btn.setAttribute('aria-label', action.label || '');
+      btn.setAttribute('aria-keyshortcuts', 'Delete');
+      btn.title = (action.label || '') + ' (Delete)';
+      btn.tabIndex = -1;
+      btn.textContent = '✕';
+      btn.addEventListener('click', (e) => { e.stopPropagation(); e.preventDefault(); action.onAction(v, { keyboard: false }); });
+      it.appendChild(btn);
+    }
     it.addEventListener('click', () => select(i));
     it.addEventListener('mousemove', () => setActive(i));
     pop.appendChild(it);
@@ -705,6 +727,10 @@ function createSortControl({ id, options, value, onChange, label, ariaLabel }) {
     else if (e.key === 'Home') { e.preventDefault(); setActive(0); }
     else if (e.key === 'End') { e.preventDefault(); setActive(itemEls.length - 1); }
     else if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); select(activeIdx); }
+    else if (e.key === 'Delete' || e.key === 'Backspace') {
+      const act = opts[activeIdx] && opts[activeIdx][3];
+      if (act && act.onAction) { e.preventDefault(); act.onAction(opts[activeIdx][0], { keyboard: true }); }
+    }
     else if (e.key === 'Escape') { e.preventDefault(); close(); }
     else if (e.key === 'Tab') { close(); }
   });

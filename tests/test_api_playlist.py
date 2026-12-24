@@ -20,7 +20,12 @@ FIXTURES = pathlib.Path(__file__).parent / "fixtures" / "playlist"
 @pytest.fixture
 def client():
     from app.main import app
-    return TestClient(app, raise_server_exceptions=True)
+    # No database behind the test client: the match route's catalog-version
+    # reads are patched to "never scanned, no rules" unless a test patches its
+    # own values.
+    with patch("app.database.get_setting", AsyncMock(return_value=None)), \
+         patch("app.database.get_pattern_rules", AsyncMock(return_value=[])):
+        yield TestClient(app, raise_server_exceptions=True)
 
 
 def _upload(client, name: str, data: bytes, content_type="application/octet-stream"):
@@ -106,6 +111,26 @@ def test_match_passes_entries_through_in_order_and_returns_rows(client):
     sent = m.await_args.args[0]
     assert [e["title"] for e in sent] == ["Neon Highway", "Run the Lights"]
     assert sent[1]["artists"] == ["Brass Monday"]
+
+
+def test_match_echoes_the_catalog_version_so_the_client_can_cache(client):
+    """The client caches matched rows per playlist against the catalog
+    version: the computed-at stamp plus a digest of the pattern rules (null
+    before a first scan). A rule save changes the match outcome without a
+    rescan, so it has to move the key too."""
+    def post():
+        with patch("app.api.playlist.match_entries", AsyncMock(return_value=[])):
+            return client.post("/api/playlist/match", json={"entries": [{"title": "x", "artist": "y"}]})
+    stamp = "2026-12-24T00:00:00+00:00"
+    with patch("app.database.get_setting", AsyncMock(return_value=stamp)) as gs:
+        before = post().json()["catalog_version"]
+    assert before.startswith(stamp + "|") and len(before) > len(stamp) + 1
+    assert gs.await_args.args[0] == "catalog_computed_at"
+    with patch("app.database.get_setting", AsyncMock(return_value=stamp)), \
+         patch("app.database.get_pattern_rules", AsyncMock(return_value=[["Feat", "feat.", "ft."]])):
+        after = post().json()["catalog_version"]
+    assert after != before and after.startswith(stamp + "|"), "a rule save moves the key without a rescan"
+    assert post().json()["catalog_version"] is None
 
 
 def test_match_truncates_an_oversized_artist_list_instead_of_rejecting(client):

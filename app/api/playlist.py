@@ -25,6 +25,7 @@ import pathlib
 from fastapi import APIRouter, File, HTTPException, UploadFile
 from pydantic import BaseModel, Field, field_validator
 
+from app import database, state
 from app.playlist.match import match_entries
 from app.playlist.parse import (
     DEFAULT_CSV_NAME, MAX_ARTISTS, MAX_BYTES, MAX_ENTRIES, MAX_STRING, TOO_LARGE_MESSAGE,
@@ -85,4 +86,6 @@ class MatchRequest(BaseModel):
 @router.post("/api/playlist/match")
 async def match_playlist(body: MatchRequest):
     rows = await match_entries([e.model_dump() for e in body.entries])
-    return {"rows": rows}
+    # The client caches matched rows per playlist against this key (null
+    # before the first scan); a rescan or a pattern-rule save moves it.
+    return {"rows": rows, "catalog_version": await state.catalog_version()}

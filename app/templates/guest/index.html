@@ -157,7 +157,7 @@
     .search-field.has-text .search-clear { opacity: 1; pointer-events: auto; transform: translateY(-50%) scale(1); }
     .search-clear:hover, .search-clear:focus-visible { background: var(--accent); color: var(--on-accent); outline: none; }
     .search-clear:active { transform: translateY(-50%) scale(.82) rotate(90deg); }
-    #search-results { padding: 0 .75rem .75rem; }
+    #search-results, #playlist-list { padding: 0 .75rem .75rem; }
 
     /* Most Played count badge (compact: 320px phones must not crowd) */
     .mp-count { font-family: 'Space Mono', ui-monospace, monospace; font-size: .72rem; color: var(--accent); min-width: 2.4rem; text-align: right; flex-shrink: 0; }
@@ -333,6 +333,7 @@
     /* Toast */
     .toast { position: fixed; bottom: 1.5rem; left: 50%; transform: translateX(-50%); background: var(--surface2); color: var(--text); padding: .65rem 1.25rem; border-radius: 8px; font-size: .85rem; white-space: nowrap; opacity: 0; transition: opacity .3s; pointer-events: none; z-index: 9999; }
     .toast.show { opacity: 1; }
+    .toast .toast-action { pointer-events: auto; margin-left: .7rem; }
     .loading { padding: 2rem; text-align: center; color: var(--muted); font-size: .85rem; }
     /* Genre/year chips + Show More now live in the shared static/browse/rail.css
        (single source for guest + admin; gradient-gloss treatment 2026-06-17). */
@@ -385,6 +386,9 @@
   <div class="tab" data-view="mostplayed-view">Most Played</div>
   <div class="tab" data-view="recentlyadded-view">Recently Added</div>
   <div class="tab" data-view="highestrated-view">Highest Rated</div>
+  <!-- Playlist (2026-12-23 playlist-browse-tab plan): default ON like the five
+       facets above; the admin's "Playlist" tab switch hides it from guests. -->
+  <div class="tab" data-view="playlist-view">Playlist</div>
   <!-- Radio is opt-in (default OFF): hidden until the admin enables it, then
        revealed by _applyTabVisibility (which clears this inline display). Fail-
        closed if /api/appearance never resolves. Admin dashboard shows it always. -->
@@ -417,7 +421,6 @@
           <button type="button" role="tab" aria-selected="false" class="filter-tab" data-filter="tracks">Tracks</button>
           <button type="button" role="tab" aria-selected="false" class="filter-tab" data-filter="albums">Albums</button>
           <button type="button" role="tab" aria-selected="false" class="filter-tab" data-filter="genres">Genres</button>
-          <button type="button" role="tab" aria-selected="false" class="filter-tab" data-filter="playlist">Playlist</button>
           <button type="button" role="tab" aria-selected="false" class="filter-tab" data-filter="tags" style="display:none">Tags</button>
         </div>
       </div>
@@ -457,6 +460,14 @@
     <!-- Highest Rated (2026-06-26 ratings-and-tags plan U7) -->
     <div id="highestrated-view" class="view">
       <div id="highestrated-list"><div class="loading">Loading…</div></div>
+    </div>
+
+    <!-- Playlist (2026-12-23 playlist-browse-tab plan). A guest's imported
+         playlist renders inside the shared browse module (mountBrowser) on the
+         first visit; the picker and intake card paint synchronously, so the
+         container ships empty rather than flashing a placeholder. -->
+    <div id="playlist-view" class="view">
+      <div id="playlist-list"></div>
     </div>
 
     <!-- Radio (2026-08-11 radio-mode plan U9). Station browse renders inside the

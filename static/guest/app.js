@@ -19,11 +19,36 @@ let isLocked = false;
 
 const toastEl = document.getElementById('toast');
 let toastTimer;
-function showToast(msg) {
-  toastEl.textContent = msg;
-  toastEl.classList.add('show');
+function showToast(msg, opts) {
+  // One toast slot per page. An optional action ({ label, onAction }) adds a
+  // button (Undo), holds the toast about eight seconds instead of three, and
+  // pauses the clock while hovered or focused; the button is returned so a
+  // keyboard-driven action can move focus onto it.
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => toastEl.classList.remove('show'), 3000);
+  toastEl.textContent = msg;
+  const action = opts && opts.action;
+  let btn = null;
+  if (action && action.label) {
+    btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'jp-pill toast-action';
+    btn.textContent = action.label;
+    btn.addEventListener('click', () => { clearTimeout(toastTimer); toastEl.classList.remove('show'); action.onAction(); });
+    toastEl.appendChild(btn);
+  }
+  toastEl.classList.add('show');
+  toastEl._armMs = action ? 8000 : 3000;
+  if (!toastEl._pauseWired) {
+    toastEl._pauseWired = true;
+    const pause = () => clearTimeout(toastTimer);
+    const resume = () => { clearTimeout(toastTimer); toastTimer = setTimeout(() => toastEl.classList.remove('show'), toastEl._armMs); };
+    toastEl.addEventListener('mouseenter', pause);
+    toastEl.addEventListener('mouseleave', resume);
+    toastEl.addEventListener('focusin', pause);
+    toastEl.addEventListener('focusout', resume);
+  }
+  toastTimer = setTimeout(() => toastEl.classList.remove('show'), toastEl._armMs);
+  return btn;
 }
 
 // ── API helper (used by page-chrome fetches; the shared modules have their own) ─
@@ -250,7 +275,7 @@ function setLocked(locked) {
 
 // ── Tabs ──────────────────────────────────────────────────────────────────
 
-const BROWSE_VIEWS = new Set(['search-view', 'artists-view', 'albums-view', 'genres-view', 'years-view', 'mostplayed-view', 'recentlyadded-view', 'radio-view']);
+const BROWSE_VIEWS = new Set(['search-view', 'artists-view', 'albums-view', 'genres-view', 'years-view', 'mostplayed-view', 'recentlyadded-view', 'highestrated-view', 'playlist-view', 'radio-view']);
 
 // Shared-module handles, declared up-front (not at their mount site below) so
 // switchTab — which reads browseHandle — is safe to call at load time. The mobile

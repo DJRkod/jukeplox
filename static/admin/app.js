@@ -16,11 +16,36 @@
 
 const toastEl = document.getElementById('toast');
 let toastTimer;
-function showToast(msg) {
-  toastEl.textContent = msg;
-  toastEl.classList.add('show');
+function showToast(msg, opts) {
+  // One toast slot per page. An optional action ({ label, onAction }) adds a
+  // button (Undo), holds the toast about eight seconds instead of three, and
+  // pauses the clock while hovered or focused; the button is returned so a
+  // keyboard-driven action can move focus onto it.
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => toastEl.classList.remove('show'), 3000);
+  toastEl.textContent = msg;
+  const action = opts && opts.action;
+  let btn = null;
+  if (action && action.label) {
+    btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'jp-pill toast-action';
+    btn.textContent = action.label;
+    btn.addEventListener('click', () => { clearTimeout(toastTimer); toastEl.classList.remove('show'); action.onAction(); });
+    toastEl.appendChild(btn);
+  }
+  toastEl.classList.add('show');
+  toastEl._armMs = action ? 8000 : 3000;
+  if (!toastEl._pauseWired) {
+    toastEl._pauseWired = true;
+    const pause = () => clearTimeout(toastTimer);
+    const resume = () => { clearTimeout(toastTimer); toastTimer = setTimeout(() => toastEl.classList.remove('show'), toastEl._armMs); };
+    toastEl.addEventListener('mouseenter', pause);
+    toastEl.addEventListener('mouseleave', resume);
+    toastEl.addEventListener('focusin', pause);
+    toastEl.addEventListener('focusout', resume);
+  }
+  toastTimer = setTimeout(() => toastEl.classList.remove('show'), toastEl._armMs);
+  return btn;
 }
 
 // ── API helpers ────────────────────────────────────────────────────────────
@@ -2128,10 +2153,12 @@ async function loadSettings() {
     if (grc) grc.checked = s.guest_radio_control === true;
     const gba = document.getElementById('guest-bulk-add');
     if (gba) gba.checked = s.guest_bulk_add === true;
-    ['genre', 'years', 'mostplayed', 'recentlyadded', 'highestrated'].forEach(f => {
+    ['genre', 'years', 'mostplayed', 'recentlyadded', 'highestrated', 'playlist'].forEach(f => {
       const el = document.getElementById('facet-' + f);
       if (el) el.checked = s['facet_' + f] !== false;
     });
+    const fPlaylist = document.getElementById('facet-playlist');
+    if (fPlaylist) fPlaylist.dispatchEvent(new Event('note-sync'));
     // Radio TAB visibility (2026-08-12): default OFF (opt-in), so hydrate checked
     // only on an explicit true — unlike the five facets above (default ON).
     const fRadio = document.getElementById('facet-radio');
@@ -2312,6 +2339,7 @@ document.getElementById('btn-save-settings').addEventListener('click', async () 
     ['facet-mostplayed', 'facet_mostplayed', 'Most Played tab'],
     ['facet-recentlyadded', 'facet_recentlyadded', 'Recently Added tab'],
     ['facet-highestrated', 'facet_highestrated', 'Highest Rated tab'],
+    ['facet-playlist', 'facet_playlist', 'Playlist tab'],
     ['facet-radio', 'facet_radio', 'Radio tab'],
   ];
   const SELECTS = [
@@ -2329,21 +2357,23 @@ document.getElementById('btn-save-settings').addEventListener('click', async () 
 
   // showToast is a singleton with one shared timer, so a burst of commits would
   // clobber each other and leave only the last one visible. Successes inside
-  // this window collapse into one message naming the count. One constant, so
-  // the behaviour is a single decision rather than a per-call-site habit.
+  // this window collapse into one message naming how many DISTINCT controls
+  // were saved: one checkbox toggled twice is "Setting saved", not "2 settings
+  // saved". One constant, so the behaviour is a single decision rather than a
+  // per-call-site habit.
   const COALESCE_MS = 1200;
-  let okCount = 0;
+  const okKeys = new Set();
   let okTimer = null;
 
   function flushOk() {
     okTimer = null;
-    if (!okCount) return;
-    showToast(okCount === 1 ? 'Setting saved' : okCount + ' settings saved');
-    okCount = 0;
+    if (!okKeys.size) return;
+    showToast(okKeys.size === 1 ? 'Setting saved' : okKeys.size + ' settings saved');
+    okKeys.clear();
   }
 
-  function noteOk() {
-    okCount += 1;
+  function noteOk(key) {
+    okKeys.add(key);
     if (okTimer) clearTimeout(okTimer);
     okTimer = setTimeout(flushOk, COALESCE_MS);
   }
@@ -2353,7 +2383,7 @@ document.getElementById('btn-save-settings').addEventListener('click', async () 
   // of the three was rejected is the one outcome coalescing must not produce.
   function noteFailure(label, err) {
     if (okTimer) { clearTimeout(okTimer); okTimer = null; }
-    okCount = 0;
+    okKeys.clear();
     const d = err && err.detail;
     showToast(label + ': ' + ((typeof d === 'string' && d) || 'could not save'));
   }
@@ -2375,7 +2405,7 @@ document.getElementById('btn-save-settings').addEventListener('click', async () 
       const value = read();
       await api('POST', '/admin/settings', { [key]: value });
       if (onOk) onOk(value);
-      noteOk();
+      noteOk(key);
     } catch (err) {
       revert();
       noteFailure(label, err);
@@ -2391,13 +2421,23 @@ document.getElementById('btn-save-settings').addEventListener('click', async () 
     if (row) row.dataset.saveMode = 'instant';
   }
 
+  // "Playlist bulk add" is inert while the Playlist tab is hidden from guests;
+  // the note under it says which state the host is in, on load and on change.
+  const bulkNote = document.getElementById('guest-bulk-add-note');
+  const syncBulkNote = (on) => {
+    if (bulkNote) bulkNote.textContent = on
+      ? '(only while the Playlist tab below is shown to guests)'
+      : '(the Playlist tab below is hidden from guests, so this has no effect until it is shown)';
+  };
   CHECKBOXES.forEach(([id, key, label]) => {
     document.querySelectorAll('#' + id).forEach(el => {
       markInstant(el);
+      if (id === 'facet-playlist') el.addEventListener('note-sync', () => syncBulkNote(el.checked));
       el.addEventListener('change', () => commit(
         [el], key, label,
         () => el.checked,
         () => { el.checked = !el.checked; },
+        id === 'facet-playlist' ? syncBulkNote : null,
       ));
     });
   });

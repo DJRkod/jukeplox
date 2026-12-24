@@ -2880,6 +2880,9 @@ async def scan_status() -> dict:
         # library or server names (see the docstring's sentinel rule). The
         # admin route adds the affected libraries on its own side.
         "grouping_degraded": bool(_browse_counts_degraded),
+        # Stamp + pattern-rules digest: the Playlist tab keys its cached
+        # match results on it, so a rescan OR a rule save expires them.
+        "catalog_version": await catalog_version(),
     }
 
 
@@ -2919,6 +2922,23 @@ def rules_sig(compiled) -> str:
     the grouping-map signature. Changes iff the rule set changes. The compiled
     rules are tiny, so repr() is a cheap, deterministic key."""
     return repr(compiled)
+
+
+async def catalog_version() -> str | None:
+    """Version key for anything a client derives from a catalog match: the
+    computed-at stamp joined with a digest of the active pattern rules, or None
+    before the first scan. A rescan moves the stamp; a rule save moves the
+    digest without a rescan, which is what the Playlist tab's cached match
+    results need, because the rules shape every match tier. Timestamp and hex
+    only, so the guest-reachable scan-status payload still names no library."""
+    import hashlib
+    from app import database
+    from app.normalize import compile_rules
+    stamp = await database.get_setting("catalog_computed_at")
+    if not stamp:
+        return None
+    digest = hashlib.sha1(rules_sig(compile_rules(await database.get_pattern_rules())).encode()).hexdigest()[:12]
+    return f"{stamp}|{digest}"
 
 
 def _build_artist_grouping(rows: list[dict], compiled) -> dict:
