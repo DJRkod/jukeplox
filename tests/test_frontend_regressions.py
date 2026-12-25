@@ -4873,9 +4873,13 @@ def test_playlist_link_is_recognised_before_the_search_debounce_and_never_fetche
 
 def test_playlist_store_replaces_same_name_and_caps_at_ten():
     sec = _playlist_section(BROWSE_JS.read_text(encoding="utf-8"))
-    m = re.search(r"save\(name, entries, truncated\)\s*\{(.*?)\n    \},", sec, re.S)
-    assert m, "the device store needs a save() that takes name, entries, truncated"
+    m = re.search(r"save\(name, entries, truncated, youtubeId\)\s*\{(.*?)\n    \},", sec, re.S)
+    assert m, "the device store needs a save() that takes name, entries, truncated and a YouTube id"
     body = m.group(1)
+    assert "this.keyForSource(youtubeId) || this.keyFor(name)" in body, (
+        "a YouTube playlist is keyed by its identifier and an upload by its name, so an "
+        "upload and a YouTube playlist with the same title never replace each other")
+    assert "keyForSource(youtubeId) { return youtubeId ? 'yt:' + youtubeId : null; }" in sec
     assert ".filter(p => p.key !== key)" in body, (
         "loading a playlist with the same normalised name must replace the earlier copy")
     assert "slice(0, _PL_CAP)" in body and "const _PL_CAP = 10;" in sec, (
@@ -4899,7 +4903,10 @@ def test_playlist_view_renders_from_activate_view_not_search():
         "normal lead and collapses a card the paste opened (rig UX review 2026-12-23)")
     clear = browse[browse.index("function _plClearLinkGuide(card)"):]
     clear = clear[:clear.index("\n  }\n")]
-    assert "pl-lead-link" in clear and "_PL_LEAD" in clear, "only a paste-marked lead is reset"
+    restore = browse[browse.index("function _plRestoreLead(card)"):]
+    restore = restore[:restore.index("\n  }\n")]
+    assert "_plRestoreLead(card)" in clear and "pl-lead-link" in restore and "_PL_LEAD" in restore, (
+        "only a paste-marked lead is reset")
     assert "_playlistRedecorateBulk" not in branch, (
         "the bulk count is kept current by the queue / now-playing / visibility pushes")
     for gone in ("searchFilter === 'playlist'", "_plPrevFilter", "_playlistLeaveForSearch",
@@ -4919,10 +4926,12 @@ def test_playlist_view_renders_from_activate_view_not_search():
 def test_playlist_link_paste_jumps_through_the_tab_strip_and_reveals_the_tab():
     browse = BROWSE_JS.read_text(encoding="utf-8")
     sec = _playlist_section(browse)
-    route = sec[sec.index("function _playlistRouteLink(input)"):]
+    route = sec[sec.index("function _playlistRouteLink(input, youtubeLink)"):]
     route = route[:route.index("\n  }\n")]
     assert "_plShowGuide = true;" in route and "_showPane('playlist-view')" in route, (
         "the jump goes through the page's own tab wiring so BROWSE_VIEWS and activateView run")
+    assert "_plPendingLink = youtubeLink" in route, (
+        "a YouTube link rides to the view as the link itself, not only a flag")
     assert "filter-tab" not in route and "_plApplyLinkGuide" not in route, (
         "the search box lives inside the Search view, so there is no in-place branch")
     wire = browse[browse.index("function _wireSearch()"):browse.index("async function doSearch(")]
@@ -4941,7 +4950,8 @@ def test_playlist_link_paste_jumps_through_the_tab_strip_and_reveals_the_tab():
 def test_playlist_renderer_names_forbidden_in_per_page_files():
     for path in (GUEST_APP, ADMIN_APP):
         src = path.read_text(encoding="utf-8")
-        for name in ("renderPlaylistTab", "_playlistStore", "_playlistUnavailableRow", "_playlistAddAll"):
+        for name in ("renderPlaylistTab", "_playlistStore", "_playlistUnavailableRow", "_playlistAddAll",
+                     "_plLoadLink", "_plPendingLink", "_PL_YT_IN_TEXT"):
             assert name not in src, f"{path.name} must not fork {name}; it lives in static/browse/index.js"
 
 
@@ -5214,7 +5224,7 @@ def test_playlist_second_rig_review_unity_and_states():
         assert dead not in rail, dead
     assert "add.className = 'pl-add jp-pill';" in sec and "retry.className = 'pl-retry jp-pill';" in sec
     # The shared picker keeps its own trigger height; the popover gets room and a two-line clamp.
-    assert ".pl-picker .jp-sortctl-trigger { max-width: 12rem; }" in rail
+    assert ".pl-picker .jp-sortctl-trigger { max-width: min(12rem, 100%); }" in rail
     assert ".pl-picker .jp-sortctl-pop { min-width:" in rail
     assert "-webkit-line-clamp:2" in shared[shared.index(".jp-sortctl-item.jp-sortctl-wrap-labels"):][:200]
     assert "aria-keyshortcuts', 'Delete'" in shared, "the ✕ names its shortcut"
@@ -5239,9 +5249,228 @@ def test_playlist_second_rig_review_unity_and_states():
     card = sec[sec.index("function _plIntakeCard("):]
     card = card[:card.index("\n  }\n")]
     assert card.index('class="pl-msg"') < card.index('<details class="pl-how">')
-    clear = sec[sec.index("function _plClearLinkGuide("):]
+    clear = sec[sec.index("function _plRestoreLead("):]
     clear = clear[:clear.index("\n  }\n")]
     assert "how.open = false" in clear
     assert "'That looks like a Spotify link." in sec, "a short link may not be a playlist at all"
     # Counts are formatted alike on the strip.
     assert "available.toLocaleString()" in body and "(1000).toLocaleString()" in body
+
+
+# ── YouTube playlist links (Playlist tab second intake) ───────────────────────
+
+def _yt_pattern(sec):
+    m = re.search(r"const _PL_YT_IN_TEXT = /(.*)/i;", sec)
+    assert m, "the YouTube link pattern must be a single regex literal beside _PL_URL_IN_TEXT"
+    return re.compile(m.group(1), re.I)
+
+
+def test_youtube_link_pattern_finds_playlist_links_in_text_without_lookbehind():
+    sec = _playlist_section(BROWSE_JS.read_text(encoding="utf-8"))
+    pat = _yt_pattern(sec)
+    pl = "PLx7Fq2_Ab-c9Zt4"
+    accepted = {
+        f"check this out https://music.youtube.com/playlist?list={pl}&si=abc": f"https://music.youtube.com/playlist?list={pl}&si=abc",
+        f"https://www.youtube.com/watch?v=dQw4w9WgXcQ&list={pl}&index=2": f"https://www.youtube.com/watch?v=dQw4w9WgXcQ&list={pl}&index=2",
+        f"https://youtu.be/dQw4w9WgXcQ?list={pl}": f"https://youtu.be/dQw4w9WgXcQ?list={pl}",
+        f"youtube.com/playlist?list={pl}": f"youtube.com/playlist?list={pl}",
+        f"(https://m.youtube.com/playlist?list={pl})": f"https://m.youtube.com/playlist?list={pl})",
+    }
+    for text, link in accepted.items():
+        m = pat.search(text)
+        assert m, f"should route to the Playlist tab: {text}"
+        assert m.group(1) == link, f"the first group is the link as pasted: {text}"
+    # Any other YouTube link also goes to the tab, where the server explains
+    # it is not a playlist (rig review: a video link gave "No results").
+    for text in ["https://www.youtube.com/watch?v=dQw4w9WgXcQ", "https://www.youtube.com/@SomeChannel"]:
+        assert pat.search(text), f"a YouTube link that is not a playlist still routes: {text}"
+    for text in [
+        "https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M",
+        "list=PLx7Fq2_Ab-c9Zt4",
+        "youtube playlist",
+    ]:
+        assert not pat.search(text), f"should run an ordinary search: {text}"
+
+
+def test_search_box_routes_a_youtube_link_with_the_link_before_the_debounce():
+    browse = BROWSE_JS.read_text(encoding="utf-8")
+    wire = browse[browse.index("function _wireSearch()"):browse.index("async function doSearch(")]
+    yt = wire.index("const ytLink = q ? _plYouTubeLinkIn(q) : null;")
+    route = wire.index("if (ytRoutes && _plTabReachable()) { _playlistRouteLink(input, ytLink); return; }")
+    assert "_plYouTubeId(ytLink) || e.inputType === 'insertFromPaste'" in wire, (
+        "a non-playlist YouTube link routes only when pasted, so typing a URL does not jump mid-word")
+    assert yt < route < wire.index("searchTimer = setTimeout(() => doSearch(q), 400)"), (
+        "the YouTube check runs before the debounce, and only while the tab is reachable, "
+        "so a guest whose host hid the tab gets an ordinary search")
+    sec = _playlist_section(browse)
+    assert "_PL_YT_IN_TEXT.exec(text" in sec
+
+
+def test_pending_youtube_link_is_consumed_by_render_and_activate():
+    browse = BROWSE_JS.read_text(encoding="utf-8")
+    sec = _playlist_section(browse)
+    render = sec[sec.index("async function renderPlaylistTab()"):]
+    render = render[:render.index("\n  }\n")]
+    assert "if (_plPendingLink) _plConsumeLink(card);" in render
+    act = browse[browse.index("function activateView(viewId)"):]
+    act = act[:act.index("\n  }\n")]
+    branch = act[act.index("viewId === 'playlist-view'"):]
+    assert "_plPendingLink" in branch and "_plConsumeLink(card)" in branch, (
+        "a link pasted after the first visit must still start the read")
+    consume = sec[sec.index("function _plConsumeLink(card)"):]
+    consume = consume[:consume.index("\n  }\n")]
+    assert "_config.youtubeLinks === false" in consume and "_plNoKeyText()" in consume, (
+        "with no key stored the lead says so instead of reading")
+    no_key = sec[sec.index("function _plNoKeyText()"):]
+    no_key = no_key[:no_key.index("\n  }\n")]
+    assert "_config.authMode === 'admin' ? _PL_YT_NO_KEY_ADMIN : _PL_YT_NO_KEY" in no_key
+    assert "Add a YouTube API key in Setup \\u2192 Settings" in sec, "the host is told where the key goes"
+    consume_id = consume.index("const id = _plYouTubeId(link);")
+    assert consume_id < consume.index("_config.youtubeLinks === false"), (
+        "only a playlist link gets the no-key note; any other link asks the server, which explains")
+
+
+def test_youtube_read_shows_a_loading_row_under_its_own_key():
+    sec = _playlist_section(BROWSE_JS.read_text(encoding="utf-8"))
+    body = sec[sec.index("async function _plLoadLink(link, card, fromField)"):]
+    body = body[:body.index("\n  }\n")]
+    key = body.index("const loadKey = 'loading:yt:' + id;")
+    ignore = body.index("if (id && _plLoading.has(loadKey)) return;")
+    placeholder = body.index("_plLoading.set(loadKey, stored ? stored.name : 'YouTube playlist')")
+    call = body.index("await _api('POST', '/api/playlist/youtube', { url: link })")
+    cleared = body.index("_plLoading.delete(loadKey)")
+    assert key < ignore < placeholder < call < cleared, (
+        "a re-paste of a loading playlist does nothing; the loading row (stored name when a "
+        "stored copy exists) goes in before the read and comes out after it, success or not")
+    fail = body[body.index("if (status !== 200"):]
+    assert "_plLoadParsed" not in fail[:fail.index("return;\n    }")], (
+        "a failed read leaves the stored copy untouched")
+    assert "d.category === 'no_key'" in body, "a stale page learns about a cleared key from the server"
+
+
+def test_youtube_entries_keep_the_unavailable_mark_and_their_identity():
+    sec = _playlist_section(BROWSE_JS.read_text(encoding="utf-8"))
+    body = sec[sec.index("function _plLoadParsed(p)"):]
+    body = body[:body.index("\n  }\n")]
+    assert "e.unavailable ? { unavailable: true } : {}" in body, (
+        "the stored entries are rebuilt from a fixed field list; dropping the server's mark "
+        "would let a full-album upload match as a track")
+    assert "p.source === 'youtube' ? p.source_id : null" in body
+    assert "_playlistStore.save(p.name, entries, p.truncated, youtubeId)" in body
+    render = sec[sec.index("async function renderPlaylistTab()"):]
+    render = render[:render.index("\n  }\n")]
+    assert "shown.source === 'youtube'" in render and "split the playlist on YouTube to load the rest.</span>" in render, (
+        "a truncated YouTube playlist does not ask for a shorter export")
+
+
+def test_playlist_section_contacts_only_this_server():
+    sec = _playlist_section(BROWSE_JS.read_text(encoding="utf-8"))
+    assert sec.count("fetch(") == 1, "the only fetch the section makes itself is the multipart upload"
+    targets = re.findall(r"_api\('[A-Z]+',\s*'([^']+)'", sec)
+    assert set(targets) <= {"/api/scan-status", "/api/playlist/match", "/api/playlist/youtube"}, targets
+    assert "googleapis" not in sec, (
+        "the browser never reads YouTube itself; the server does, with the host's key")
+
+
+def test_spotify_guidance_names_spotify_and_only_spotify_opens_the_export_steps():
+    sec = _playlist_section(BROWSE_JS.read_text(encoding="utf-8"))
+    assert ("const _PL_GUIDE = 'That looks like a Spotify link. Jukeplox can\\u2019t read Spotify links \\u2014 '\n"
+            "    + 'upload an export of the playlist instead.';") in sec, (
+        "Jukeplox now reads YouTube links, so the Spotify sentence must say which links it can't read")
+    form = sec[sec.index("form.addEventListener('submit'"):]
+    form = form[:form.index("\n    });")]
+    assert "!_plYouTubeLinkIn(text) && _PL_URL_IN_TEXT.test(text)" in form and "_plApplyLinkGuide(card)" in form, (
+        "a Spotify link pasted into the YouTube field gets the export guidance, not a not-a-playlist error")
+    guide = sec[sec.index("function _plApplyLinkGuide(card, message)"):]
+    guide = guide[:guide.index("\n  }\n")]
+    assert "message || _PL_GUIDE" in guide and "if (how && !message) how.open = true;" in guide
+
+
+def test_paste_field_is_shown_only_with_a_key_and_uses_the_page_controls():
+    sec = _playlist_section(BROWSE_JS.read_text(encoding="utf-8"))
+    card = sec[sec.index("function _plIntakeCard(open)"):]
+    card = card[:card.index("\n  }\n")]
+    assert "'<div class=\"pl-intake-title\">Load a playlist</div>'" in card
+    assert "'<form class=\"pl-link\"' + (_config.youtubeLinks ? '' : ' hidden') + '>'" in card
+    assert 'for="pl-link-input"' in card, "the paste field has a visible label"
+    assert 'class="pl-link-load jp-pill"' in card, "Load is the page's pill, not a new button recipe"
+    flag = sec[sec.index("function _plApplyLinkFlag()"):]
+    flag = flag[:flag.index("\n  }\n")]
+    assert "form.hidden = !_config.youtubeLinks" in flag
+
+
+def test_shared_js_passes_the_youtube_flag_and_the_module_guards_it():
+    shared = (ROOT / "static" / "shared.js").read_text(encoding="utf-8")
+    assert "defaults.guest_radio_control, defaults.guest_bulk_add, defaults.youtube_links);" in shared
+    assert "if (typeof data.youtube_links === 'boolean')" in shared
+    browse = BROWSE_JS.read_text(encoding="utf-8")
+    assert ("setGuestVisibility: (ratingsVisible, tagsVisible, facets, guestRadioControl, "
+            "guestBulkAdd, youtubeLinks) =>") in browse
+    assert "if (typeof youtubeLinks === 'boolean') {" in browse, (
+        "an older caller that omits the flag must not clobber it")
+
+
+def test_admin_youtube_key_control_has_its_own_save_and_is_never_hydrated_with_the_key():
+    tpl = ADMIN_TEMPLATE.read_text(encoding="utf-8")
+    row = tpl[tpl.index('<div class="panel-row" id="youtube-key-row" data-save-mode="own">'):]
+    row = row[:row.index("\n      </div>\n")]
+    assert 'class="reject-detail"' in row and "#f87171" not in row, "errors use the page's reject-detail recipe"
+    assert "youtube-key-saved" not in row, "a stored key shows as the placeholder plus Clear, not a bespoke span"
+    assert 'class="btn btn-sm btn-secondary" id="btn-clear-youtube-key"' in row
+    assert "How do I get a key?" in row
+    assert "#youtube-key-row > .radio-group { flex: 1 1 18rem; min-width: 0; }" in tpl, (
+        "the row's controls wrap inside the control column on desktop and under the label on a "
+        "phone like every other row, never squeezed (rig review P1, round 2)")
+    assert '<input id="youtube-key" type="password"' in row, "the key field is a password field"
+    assert 'id="btn-save-youtube-key" disabled' in row and 'id="btn-clear-youtube-key" hidden' in row
+    assert 'class="btn btn-primary btn-sm" id="btn-save-youtube-key"' in row, (
+        "Save reuses the Settings page's button recipe")
+    assert "YouTube Data API v3 enabled and no application restriction" in row
+    assert 'class="field-note"' in row, "the help line is the page's .field-note"
+    settings = tpl[tpl.index('id="guest-bulk-add-note"'):tpl.index('id="btn-save-settings"')]
+    assert 'id="youtube-key-row"' in settings and settings.index('id="youtube-key-row"') < settings.index('id="facet-playlist"'), (
+        "the key control sits with the Playlist rows, inside Settings, above Save Settings")
+    app = ADMIN_APP.read_text(encoding="utf-8")
+    block = app[app.index("// YouTube key (Setup → Settings)"):]
+    block = block[:block.index("\n})();\n")]
+    assert "fetch('/admin/youtube-key', {\n        method: 'POST'" in block
+    assert "fetch('/admin/youtube-key', { method: 'DELETE' })" in block
+    for cat in ("key_restricted", "key_refused", "quota"):
+        assert f"cat === '{cat}'" in block, f"the save branches on {cat}"
+    assert "save.disabled = busy || !input.value.trim()" in block, (
+        "Save is disabled while the field is empty or a check is running")
+    assert "confirm('Clear the YouTube key?" in block, "Clear asks once with the page's confirm"
+    assert "tag.textContent = instant ? 'instant' : own ? 'own save' : 'needs save';" in app, (
+        "the own-save row carries the same tag recipe as every other Settings row")
+    assert "if (ykInput.value.trim()) dirty.push(YOUTUBE_KEY);" in app, (
+        "a typed but unsaved key counts in the unsaved-changes bar and the leave-Setup guard")
+    assert "youtube_key" not in app[app.index("const FIELDS"):app.index("const GROUPS")], (
+        "the key is not a batched settings field, so it never joins Save Settings or the unsaved count")
+    hydrate = app[app.index("// YouTube key: only whether one is stored ever reaches the page."):]
+    hydrate = hydrate[:hydrate.index("});") + 3]
+    assert "s.youtube_key_set !== true" in hydrate and ".value" not in hydrate
+
+
+def test_rig_review_youtube_states_reuse_the_card_controls():
+    """2026-12-25 rig review: a read says it is reading in the card's status
+    line (as an upload does), a removed video says so instead of "Not in
+    library", a field paste keeps focus in the field after an error, the host
+    gets host wording, a re-read says Updated, and the picker never opens off
+    the left edge."""
+    browse = BROWSE_JS.read_text(encoding="utf-8")
+    sec = _playlist_section(browse)
+    body = sec[sec.index("async function _plLoadLink(link, card, fromField)"):]
+    body = body[:body.index("\n  }\n")]
+    assert body.index("msg0.textContent = _PL_YT_READING;") < body.index("await _api('POST', '/api/playlist/youtube'")
+    assert "const _PL_YT_READING = 'Reading the YouTube playlist\\u2026';" in sec
+    assert "_PL_YT_ADMIN_MESSAGES[d.category]" in body and "_config.authMode === 'admin'" in body
+    assert "retry.focus(); retry.select();" in body and "msg.focus();" in body
+    row = sec[sec.index("function _playlistUnavailableRow(r)"):]
+    row = row[:row.index("\n  }\n")]
+    assert "Removed from YouTube" in row and "Made private on YouTube" in row and "Not in library" in row
+    parsed = sec[sec.index("function _plLoadParsed(p)"):]
+    parsed = parsed[:parsed.index("\n  }\n")]
+    assert "if (replacing && youtubeId) _config.toast(`Updated “${p.name}”`);" in parsed
+    shared = (ROOT / "static" / "shared.js").read_text(encoding="utf-8")
+    assert "if (pop.getBoundingClientRect().left < 8) {" in shared, (
+        "a picker panel wider than the space beside its trigger is pinned 8px from the left edge")

@@ -178,3 +178,145 @@ def test_playlist_route_module_makes_no_outbound_requests():
         text = src.read_text(encoding="utf-8")
         for needle in ("httpx", "aiohttp", "urllib.request", "requests", "spotify.com"):
             assert needle not in text, f"{src.name} mentions {needle}"
+
+
+# ── YouTube playlist links ─────────────────────────────────────────────────────
+
+YT_KEY = "AIzaFAKE-route-test-key-0001"
+YT_PL = "PLfictional0123456789"
+YT_LINK = f"have a listen https://music.youtube.com/playlist?list={YT_PL}&si=x1"
+
+
+def _yt_playlist():
+    from app.playlist.parse import ParsedPlaylist, PlaylistEntry
+    return ParsedPlaylist(
+        name="Rooftop Party Mix",
+        entries=[PlaylistEntry(title="Night Ferry", artist="Velvet Static",
+                               artists=["Velvet Static"], primary_artist="Velvet Static"),
+                 PlaylistEntry(title="Deleted video", artist=None, unavailable=True)],
+        truncated=False, source="youtube", source_id=YT_PL)
+
+
+def _yt(client, text, key=YT_KEY, reader=None):
+    reader = reader or AsyncMock(return_value=_yt_playlist())
+    with patch("app.database.get_youtube_api_key", AsyncMock(return_value=key)), \
+         patch("app.api.playlist.read_playlist", reader):
+        return client.post("/api/playlist/youtube", json={"url": text}), reader
+
+
+def test_a_youtube_link_returns_the_import_shape_with_its_source(client):
+    resp, reader = _yt(client, YT_LINK)
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["truncated"] is False
+    [pl] = body["playlists"]
+    assert pl["name"] == "Rooftop Party Mix"
+    assert pl["source"] == "youtube" and pl["source_id"] == YT_PL
+    assert pl["entries"][0]["title"] == "Night Ferry"
+    assert pl["entries"][1]["unavailable"] is True
+    reader.assert_awaited_once_with(YT_PL, YT_KEY)
+    assert YT_KEY not in resp.text
+
+
+def test_without_a_stored_key_the_link_is_refused_and_nothing_is_read(client):
+    resp, reader = _yt(client, YT_LINK, key=None)
+    assert resp.status_code == 403
+    assert resp.json()["detail"]["category"] == "no_key"
+    reader.assert_not_awaited()
+
+
+@pytest.mark.parametrize("text, category", [
+    ("https://www.youtube.com/watch?v=RDdQw4w9WgXc&list=RDdQw4w9WgXcQ", "personal_list"),
+    ("https://www.youtube.com/playlist?list=WL", "personal_list"),
+    ("https://www.youtube.com/watch?v=dQw4w9WgXcQ", "not_playlist"),
+    ("https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M", "not_playlist"),
+])
+def test_links_refused_locally_never_reach_the_reader(client, text, category):
+    resp, reader = _yt(client, text)
+    assert resp.status_code == 400
+    assert resp.json()["detail"]["category"] == category
+    reader.assert_not_awaited()
+
+
+@pytest.mark.parametrize("category, status, fragment", [
+    ("not_found", 404, "private or doesn't exist (public and unlisted playlists work)"),
+    ("quota", 502, "daily limit for this host is used up"),
+    ("key_refused", 502, "refused the host's YouTube key"),
+    ("unreachable", 502, "could not be reached, try again in a minute"),
+    ("empty", 400, "no videos to match"),
+])
+def test_reader_failures_map_to_status_and_guest_sentence(client, category, status, fragment):
+    from app.youtube.links import YouTubeReadError
+    resp, _ = _yt(client, YT_LINK, reader=AsyncMock(side_effect=YouTubeReadError(category)))
+    assert resp.status_code == status
+    detail = resp.json()["detail"]
+    assert detail["category"] == category
+    assert fragment in detail["message"]
+
+
+def test_an_oversized_link_body_is_refused_before_parsing(client):
+    resp, reader = _yt(client, "https://www.youtube.com/playlist?list=" + "A" * 3000)
+    assert resp.status_code in (413, 422)
+    reader.assert_not_awaited()
+
+
+def test_match_treats_a_youtube_url_as_an_ordinary_string(client):
+    captured = {}
+    async def fake(entries):
+        captured["entries"] = entries
+        return [{"state": "unavailable", "track_id": None, "plex_held": False,
+                 "title": e["title"], "artist": e.get("artist"), "album": None,
+                 "duration_ms": None, "entry_title": e["title"], "entry_artist": e.get("artist")}
+                for e in entries]
+    with patch("app.api.playlist.match_entries", AsyncMock(side_effect=fake)):
+        resp = client.post("/api/playlist/match", json={"entries": [
+            {"title": f"https://www.youtube.com/playlist?list={YT_PL}", "artist": None},
+        ]})
+    assert resp.status_code == 200
+    assert captured["entries"][0]["title"].startswith("https://www.youtube.com/")
+
+
+def test_the_match_route_carries_the_unavailable_mark_to_the_matcher(client):
+    captured = {}
+    async def fake(entries):
+        captured["entries"] = entries
+        return []
+    with patch("app.api.playlist.match_entries", AsyncMock(side_effect=fake)):
+        resp = client.post("/api/playlist/match", json={"entries": [
+            {"title": "Deleted video", "artist": None, "unavailable": True},
+            {"title": "Night Ferry", "artist": "Velvet Static"},
+        ]})
+    assert resp.status_code == 200
+    assert [e["unavailable"] for e in captured["entries"]] == [True, False]
+
+
+# The one outside host this feature may contact, and the one module allowed to.
+_YT_API_HOST = "www.googleapis.com"
+_YT_CLIENT = pathlib.Path(__file__).parent.parent / "app" / "youtube" / "client.py"
+_HOSTNAME = __import__("re").compile(r"\b(?:[a-z0-9-]+\.)+(?:com|net|org|io|be|dev)\b")
+
+
+def _api_host_offenders(files: dict[str, str]) -> list[str]:
+    """Names of the files, other than the YouTube client, that name the Data
+    API host."""
+    return [name for name, text in files.items()
+            if name != str(_YT_CLIENT) and _YT_API_HOST in text]
+
+
+def test_only_the_youtube_client_contacts_the_data_api_host():
+    """The reader is the one module that imports an HTTP client for this
+    feature and the one file under app/ that names the API host; the shipped
+    no-outbound scan above keeps the route module and the playlist package
+    free of any HTTP client."""
+    text = _YT_CLIENT.read_text(encoding="utf-8")
+    assert "httpx" in text
+    assert set(_HOSTNAME.findall(text)) == {_YT_API_HOST}
+    root = pathlib.Path(__file__).parent.parent / "app"
+    files = {str(p): p.read_text(encoding="utf-8") for p in root.rglob("*.py")}
+    assert _api_host_offenders(files) == []
+
+
+def test_the_host_scan_catches_a_planted_literal():
+    planted = {str(_YT_CLIENT): "httpx " + _YT_API_HOST,
+               "app/api/playlist.py": f'URL = "https://{_YT_API_HOST}/youtube/v3"'}
+    assert _api_host_offenders(planted) == ["app/api/playlist.py"]

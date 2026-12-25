@@ -6117,3 +6117,102 @@ async def test_plex_rescan_clears_the_pending_rebuild_flag_before_the_crawl(clie
         resp = client.post("/admin/plex/rescan")
     assert resp.status_code == 200
     delete_setting.assert_awaited_once_with(plex_health.PENDING_KEY)
+
+
+# ── YouTube Data API key (own save, never served) ─────────────────────────────────
+
+YT_KEY = "AIzaFAKE-admin-test-key-0001"
+
+
+def test_youtube_key_routes_require_auth(anon_client, mock_session):
+    assert anon_client.post("/admin/youtube-key", json={"key": YT_KEY}).status_code == 401
+    assert anon_client.delete("/admin/youtube-key").status_code == 401
+
+
+def _yt_patches(validate_result=None):
+    saved = []
+    return saved, (
+        patch("app.youtube.client.validate_key", AsyncMock(return_value=validate_result)),
+        patch("app.database.set_youtube_api_key", AsyncMock(side_effect=lambda v: saved.append(v))),
+    )
+
+
+def test_saving_a_valid_youtube_key_stores_it_and_never_echoes_it(client, mock_state):
+    saved, (p_validate, p_set) = _yt_patches(None)
+    with p_validate as validate, p_set:
+        resp = client.post("/admin/youtube-key", json={"key": f"  {YT_KEY}  "})
+    assert resp.status_code == 200
+    assert resp.json() == {"ok": True}
+    assert YT_KEY not in resp.text
+    validate.assert_awaited_once_with(YT_KEY)
+    assert saved == [YT_KEY]
+
+
+@pytest.mark.parametrize("category, fragment", [
+    ("key_refused", "YouTube Data API v3"),
+    ("key_restricted", "application restriction"),
+    ("quota", "daily limit"),
+    ("unreachable", "could not be reached"),
+])
+def test_a_refused_youtube_key_is_not_stored(client, mock_state, category, fragment):
+    saved, (p_validate, p_set) = _yt_patches(category)
+    with p_validate, p_set:
+        resp = client.post("/admin/youtube-key", json={"key": YT_KEY})
+    assert resp.status_code == 400
+    detail = resp.json()["detail"]
+    assert detail["category"] == category
+    assert fragment in detail["message"]
+    assert YT_KEY not in resp.text
+    assert saved == []
+
+
+def test_a_blank_youtube_key_is_refused_before_any_call(client, mock_state):
+    saved, (p_validate, p_set) = _yt_patches(None)
+    with p_validate as validate, p_set:
+        resp = client.post("/admin/youtube-key", json={"key": "   "})
+    assert resp.status_code in (400, 422)
+    validate.assert_not_awaited()
+    assert saved == []
+
+
+def test_clearing_the_youtube_key(client, mock_state):
+    saved, (_, p_set) = _yt_patches(None)
+    with p_set:
+        resp = client.delete("/admin/youtube-key")
+    assert resp.status_code == 200
+    assert saved == [None]
+
+
+@pytest.mark.parametrize("is_set", [True, False])
+def test_settings_report_whether_a_youtube_key_is_set_without_the_key(client, mock_state, is_set):
+    with patch("app.api.admin.database.get_setting", AsyncMock(return_value=None)), \
+         patch("app.database.youtube_key_set", AsyncMock(return_value=is_set)):
+        resp = client.get("/admin/settings")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["youtube_key_set"] is is_set
+    assert "youtube_api_key" not in body
+
+
+def test_the_batched_settings_save_ignores_a_youtube_key_field(client, mock_state):
+    store: dict[str, str] = {}
+    async def fake_get(key, default=None): return store.get(key, default)
+    async def fake_set(key, value): store[key] = value
+    with patch("app.database.get_setting", AsyncMock(side_effect=fake_get)), \
+         patch("app.database.set_setting", AsyncMock(side_effect=fake_set)), \
+         patch("app.events.bus.manager.broadcast_to_all", AsyncMock()):
+        resp = client.post("/admin/settings", json={"youtube_api_key": YT_KEY, "guest_bulk_add": True})
+    assert resp.status_code == 200
+    assert "youtube_api_key" not in store
+    assert all(YT_KEY not in v for v in store.values())
+
+
+@pytest.mark.parametrize("bad", ["AIzaFAKE\u200bkey", "AIzaFAKE key", "AIzaFAKE\u2019key"])
+def test_a_youtube_key_with_invisible_or_non_ascii_characters_is_refused(client, mock_state, bad):
+    saved, (p_validate, p_set) = _yt_patches(None)
+    with p_validate as validate, p_set:
+        resp = client.post("/admin/youtube-key", json={"key": bad})
+    assert resp.status_code == 400
+    assert resp.json()["detail"]["category"] == "key_refused"
+    validate.assert_not_awaited()
+    assert saved == []

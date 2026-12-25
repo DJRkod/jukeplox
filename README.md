@@ -24,6 +24,8 @@ Desktop there can't discover speakers.
   account, no password.
 - **Party-ready** — shared queue, now playing, search, genre and most-played browse,
   gapless playback.
+- **Bring a playlist** — guests load a Spotify export or paste a YouTube / YouTube Music
+  playlist link and queue the tracks your library has, in the playlist's order.
 - **Self-hosted** — one Docker container on any Linux box (Raspberry Pi, NAS, or server),
   or a native systemd service on Debian 12 — no Docker needed, 32-bit x86 included.
 
@@ -161,6 +163,49 @@ speakers — the host is only part of the multi-room mesh if a Snapcast/Sendspin
 Host-networking notes: snapserver's control (1705) and web (1780) ports bind to
 loopback; the client stream port (1704) is LAN-facing by design. Set `BIND_HOST`
 to this server's LAN IP so Sendspin advertises a reachable address.
+
+## Playlists from Spotify and YouTube
+
+The **Playlist** tab shows a guest's playlist in its original order, marks each track the
+library has (exact, or *probable* for a close version) and dims the ones it doesn't, so
+guests can queue from it. Playlists stay in the guest's browser. Hide the tab from guests
+under **Setup → Settings → Browse tabs for guests**.
+
+- **Spotify** — upload an export file: an Exportify CSV ([exportify.net](https://exportify.net))
+  or `Playlist1.json` from Spotify's data download (Account → Privacy → Download your data).
+  Jukeplox never contacts Spotify; a pasted Spotify link only explains how to export.
+- **YouTube / YouTube Music** — paste a public or unlisted playlist link into the search
+  box or the tab. This needs a free Google API key, entered once by the host (below).
+  Without one, a pasted link says the host hasn't enabled YouTube links.
+
+### YouTube Data API key
+
+1. Open the [Google Cloud console](https://console.cloud.google.com/) and create a project
+   (any name).
+2. **APIs & Services → Library**, search for **YouTube Data API v3**, and click **Enable**.
+3. **APIs & Services → Credentials → Create credentials → API key**.
+4. Edit the key. Under **Application restrictions** choose **None**: Jukeplox calls Google
+   from your server, so a website or app restriction blocks it. Under **API restrictions**
+   choose **Restrict key** and tick **YouTube Data API v3**. Save.
+5. In Jukeplox, paste the key under **Setup → Settings → YouTube links** and click
+   **Save key**. Jukeplox checks it with Google once and refuses a key that doesn't work,
+   saying why (the API not enabled, a restriction, or the day's quota used up).
+
+Google's own guide: [Implement authorization](https://developers.google.com/youtube/registering_an_application) (YouTube Data API docs).
+
+- **Quota:** the default is 10,000 units a day, reset at midnight Pacific time. Reading a
+  playlist costs one unit per 50 videos plus one, so a 1,000-video playlist is about 21
+  units. When the day's quota runs out, guests are told to try again tomorrow.
+- **Storage:** the key is stored encrypted and never shown again; **Clear** removes it.
+  Open pages pick up a new or cleared key on their next load.
+- **What leaves the server:** with a key stored, Jukeplox contacts only the YouTube Data API
+  (`www.googleapis.com`), and only when someone pastes a playlist link. It reads the
+  playlist's title and its videos' titles and channel names; it sends nothing about your
+  library or your guests.
+- **Limits:** the first 1,000 videos of a playlist are read. Watch Later, History, Liked
+  videos, mixes and private playlists can't be read with a key. Video titles are turned
+  into artist and title with pattern rules, so a fan upload or an unusual title can show as
+  missing even when the library has the song.
 
 ## More music sources
 

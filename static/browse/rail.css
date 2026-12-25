@@ -591,7 +591,10 @@
   font: inherit; font-size: .8rem; font-weight: 600; line-height: 1;
   transition: background .14s ease, color .14s ease;
 }
-.jp-pill:hover, .jp-pill:focus-visible { background: var(--accent-ui, var(--accent)); color: var(--on-accent, #fff); outline: none; }
+.jp-pill:focus-visible { background: var(--accent-ui, var(--accent)); color: var(--on-accent, #fff); outline: none; }
+/* Hover fill only where there is a pointer: a phone keeps :hover after a tap,
+   which left a tapped pill looking pressed. */
+@media (hover: hover) { .jp-pill:hover { background: var(--accent-ui, var(--accent)); color: var(--on-accent, #fff); } }
 .jp-pill:focus-visible { box-shadow: 0 0 0 2px var(--bg), 0 0 0 4px var(--accent-ui, var(--accent)); }
 .jp-pill-accent { border-color: var(--accent-ui, var(--accent)); background: var(--accent-dim, transparent); }
 .jp-pill:disabled { opacity: .5; cursor: default; background: var(--surface2); color: var(--accent-ui, var(--accent)); }
@@ -809,7 +812,7 @@
    rows do not reflow when the match call resolves. Shared by guest + admin. */
 .pl-picker { padding-right: .75rem; }
 .pl-picker .jp-sortctl-pop { max-height: 60vh; overflow-y: auto; }
-.pl-picker .jp-sortctl-trigger { max-width: 12rem; }
+.pl-picker .jp-sortctl-trigger { max-width: min(12rem, 100%); }
 .pl-picker .jp-sortctl-pop { min-width: min(calc(100vw - 24px), 20rem); }
 .pl-picker .jp-sortctl-label { display: block; max-width: 9.5rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 /* Opaque base under the --surface tint, as #search-bar and the sort popover do:
@@ -823,6 +826,14 @@
 .pl-progress .pl-progress-bar { margin-top: .5rem; height: 4px; border-radius: 2px; background: var(--divider); overflow: hidden; }
 .pl-progress .pl-progress-bar i { display: block; height: 100%; width: 0; background: var(--accent-grad, var(--accent)); transition: width .25s ease; }
 .pl-add { margin-left: auto; flex-shrink: 0; }
+/* A long playlist name shortens the trigger rather than pushing the Load pill
+   out of the header. */
+.pl-picker .jp-sortctl-wrap { min-width: 0; }
+/* Wide screens have room for a longer name before the ellipsis. */
+@media (min-width: 900px) {
+  .pl-picker .jp-sortctl-trigger { max-width: min(28rem, 100%); }
+  .pl-picker .jp-sortctl-label { max-width: 25rem; }
+}
 .pl-add span { font-size: 1rem; }
 .pl-intake { margin: .4rem .75rem .6rem; padding: .75rem .85rem; border: 1px solid var(--border); border-radius: 12px; background: var(--surface); position: relative; }
 .pl-intake[hidden] { display: none; }
@@ -840,8 +851,18 @@
 .pl-file-btn { display: block; text-align: center; padding: .6rem .9rem; border-radius: 8px; background: var(--accent-grad, var(--accent)); color: var(--on-accent); font-weight: 600; font-size: .85rem; cursor: pointer; }
 .pl-file input:focus-visible + .pl-file-btn { outline: 2px solid var(--accent-ui, var(--accent)); outline-offset: 2px; }
 .pl-msg { font-size: .8rem; color: var(--text); margin-top: .5rem; line-height: 1.4; }
+/* YouTube link field: the search box's field look; the Load button is .jp-pill. */
+.pl-link { margin-top: .6rem; }
+.pl-link[hidden] { display: none; }
+.pl-link .pl-guide { display: block; margin-bottom: .35rem; }
+.pl-link-row { display: flex; gap: .5rem; align-items: center; }
+/* The search boxes' geometry (padding, radius, border) on the card's own
+   surface; 16px text so iOS Safari does not zoom the page on focus. */
+.pl-link-input { flex: 1; min-width: 0; padding: .5rem .9rem; border-radius: 8px; border: 1px solid var(--border); background: var(--surface2); color: var(--text); font-size: 1rem; }
+.pl-link-input:focus { outline: none; border-color: var(--accent-ui, var(--accent)); }
 .pl-msg:empty { display: none; }
 .pl-msg.pl-msg-err { color: var(--danger); }
+.pl-msg:focus { outline: none; }   /* focus moved here only so the message is read out */
 .pl-chooser { margin-top: .6rem; display: flex; flex-direction: column; gap: .35rem; }
 .pl-chooser[hidden] { display: none; }
 .pl-chooser-title { font-size: .8rem; color: var(--muted); }
@@ -856,6 +877,7 @@
 .pl-pill { display: inline-block; vertical-align: middle; margin: 0 0 .15rem .45rem; border: 1px solid var(--accent-ui, var(--accent)); color: var(--accent-ui, var(--accent)); border-radius: 999px; font-size: .72rem; line-height: 1.3; padding: .1rem .5rem; font-weight: 600; }
 .pl-from { font-size: .72rem; color: var(--muted); font-style: italic; white-space: normal; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
 .list-item.track-row.pl-unavailable { cursor: default; }
+.list-item.track-row.pl-unavailable:hover, .admin-shell .list-item.track-row.pl-unavailable:hover { background: transparent; }
 .pl-unavailable .list-title { color: var(--muted); }
 .pl-unavailable .list-sub { opacity: .7; }
 .pl-na { flex-shrink: 0; align-self: center; min-width: 44px; text-align: right; font-size: .7rem; color: var(--muted); padding: 0 .35rem; white-space: nowrap; }

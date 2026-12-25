@@ -53,6 +53,9 @@ Click **Install** and wait for **Running** (~30s). Open `http://<your-truenas-ip
    server *shared with you* stays off until you tick its libraries. A big library indexes
    in the background — search fills in as it runs.
 3. Pick a speaker under **Setup → Output**.
+4. (Optional) For YouTube playlist links on the Playlist tab, add a free Google API key
+   under **Setup → Settings → YouTube links** — see
+   [YouTube Data API key](README.md#youtube-data-api-key).
 
 **Plex is also a TrueNAS app?** It likely advertises only an internal container address,
 so Jukeplox falls back to your public address. In Plex, **Settings → Network → Custom

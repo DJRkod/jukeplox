@@ -443,6 +443,10 @@ async def get_appearance():
         # enforcement. Default off. U8 adds the Setup checkbox that writes it.
         "guest_radio_control": await database.get_guest_radio_control(),
         "guest_bulk_add": await database.get_guest_bulk_add(),
+        # Whether YouTube playlist links work: a key is stored. The page shows
+        # the paste field and the no-key note from this; the server refuses a
+        # link read on its own when no key is stored.
+        "youtube_links": await database.youtube_key_set(),
         "browse_facets": await database.get_browse_facets(),
         # Rating display style (2026-06-27): the shared appearance engine reads
         # this once on load and sets :root[data-rating-style]; CSS in rail.css

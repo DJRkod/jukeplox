@@ -401,3 +401,71 @@ async def test_thousand_entries_against_fifty_thousand_tracks(db):
     assert states.count("unavailable") == 250
     assert states.count("exact") == 500
     assert all(r["track_id"] for r in rows if r["state"] != "unavailable")
+
+
+# ── entries known not to be tracks ─────────────────────────────────────────────
+
+async def test_a_premarked_entry_is_unavailable_without_probing_the_catalog(db, monkeypatch):
+    """A full-album upload or a removed video arrives already marked; even when
+    the catalog holds a track of that title and artist it stays unavailable, and
+    the catalog is never queried for it."""
+    await _seed([_t("t1", "Static Rooms", "Dusk Cartel")])
+    probes = []
+    real_identity, real_prefix = store.find_tracks_by_identity, store.find_tracks_by_title_prefix
+
+    async def spy_identity(*a):
+        probes.append(a)
+        return await real_identity(*a)
+
+    async def spy_prefix(*a):
+        probes.append(a)
+        return await real_prefix(*a)
+
+    monkeypatch.setattr(store, "find_tracks_by_identity", spy_identity)
+    monkeypatch.setattr(store, "find_tracks_by_title_prefix", spy_prefix)
+    row = await _one({"title": "Static Rooms", "artist": "Dusk Cartel", "unavailable": True})
+    assert row["state"] == match.UNAVAILABLE
+    assert row["track_id"] is None
+    assert row["entry_title"] == "Static Rooms" and row["entry_artist"] == "Dusk Cartel"
+    assert probes == []
+    plain = await _one({"title": "Static Rooms", "artist": "Dusk Cartel"})
+    assert plain["state"] == match.EXACT
+
+
+# ── punctuation, article and accent variants (probable, never exact) ───────────
+
+async def test_a_unicode_hyphen_in_the_catalog_title_is_found(db):
+    """Retrieval used to miss it (the prefix range is on the raw base key);
+    once found, the default hyphen pattern rule makes it an exact match."""
+    await _seed([_t("t1", "Glass\u2010Hearted Box", "Velvet Static")])
+    row = await _one({"title": "Glass-Hearted Box", "artist": "Velvet Static"})
+    assert row["state"] == match.EXACT
+
+
+async def test_a_comma_difference_in_the_title_is_probable(db):
+    await _seed([_t("t1", "Hey Lady Nice Shot", "Hollow Pines")])
+    row = await _one({"title": "Hey Lady, Nice Shot", "artist": "Hollow Pines"})
+    assert row["state"] == match.PROBABLE
+
+
+@pytest.mark.parametrize("catalog_artist, entry_artist", [
+    ("Dune Radio Jr.", "Dune Radio Jr"),
+    ("Prodigal", "The Prodigal"),
+    ("V.E.S.T.", "VEST"),
+])
+async def test_artist_punctuation_and_leading_the_are_probable(db, catalog_artist, entry_artist):
+    await _seed([_t("t1", "Night Ferry", catalog_artist)])
+    row = await _one({"title": "Night Ferry", "artist": entry_artist})
+    assert row["state"] == match.PROBABLE
+
+
+async def test_an_exact_spelling_stays_exact_beside_the_loose_fallback(db):
+    await _seed([_t("t1", "Don't Look Down", "Lumen Drive")])
+    row = await _one({"title": "Don't Look Down", "artist": "Lumen Drive"})
+    assert row["state"] == match.EXACT
+
+
+async def test_loose_comparison_does_not_match_a_different_title(db):
+    await _seed([_t("t1", "Heart-Shaped Boxes", "Velvet Static")])
+    row = await _one({"title": "Heart-Shaped Box!", "artist": "Velvet Static"})
+    assert row["state"] == match.UNAVAILABLE

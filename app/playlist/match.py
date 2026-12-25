@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+import unicodedata
 
 from app import database
 from app.catalog import store
@@ -73,6 +74,33 @@ _ARTIST_SPLIT = re.compile(r"\s*(?:,|&|\(|\)|\[|\]|\b" + _FEAT_WORD + r"\s)\s*")
 
 # Export-file artist field separators (several acts in one string).
 _ENTRY_ARTIST_SEP = re.compile(r"\s*[,;]\s*")
+
+
+# Loose key for the probable tier only: accents, punctuation, spacing and a
+# leading "the" folded, so "Heart‐Shaped Box" (U+2010), "Hey Man, Nice Shot",
+# "Dinosaur Jr." and "The Prodigy" agree with the plain spelling. Equality
+# under this key is never exact.
+_LOOSE_DROP = re.compile(r"[^0-9a-z]+")
+_LOOSE_ARTICLE = re.compile(r"^\s*the\s+")
+# Retrieval: the leading run of plain characters, so a title whose catalog
+# spelling differs only in punctuation is still among the candidates.
+_PLAIN_RUN = re.compile(r"^[0-9a-z ]+")
+_MIN_PLAIN_PREFIX = 4
+
+
+def _loose(s: str) -> str:
+    s = unicodedata.normalize("NFKD", s or "").encode("ascii", "ignore").decode().lower()
+    return _LOOSE_DROP.sub("", _LOOSE_ARTICLE.sub("", s))
+
+
+def _plain_prefix(prefix: str) -> str | None:
+    """A shorter retrieval prefix that stops at the first punctuation mark,
+    or None when the prefix has none or the plain part is too short."""
+    m = _PLAIN_RUN.match(prefix)
+    if not m or m.end() == len(prefix):
+        return None
+    plain = m.group(0).rstrip()
+    return plain if len(plain) >= _MIN_PLAIN_PREFIX else None
 
 
 def strip_version(s: str) -> str:
@@ -130,10 +158,11 @@ class _Entry:
     prefix range, computed once on the loop before the batch is issued."""
 
     __slots__ = ("raw", "title", "artist", "artists", "duration_ms",
-                 "title_base", "artist_bases", "prefix")
+                 "title_base", "artist_bases", "prefix", "plain_prefix", "premarked")
 
     def __init__(self, raw: dict):
         self.raw = raw
+        self.premarked = bool(raw.get("unavailable"))
         self.title = str(raw.get("title") or "").strip()
         self.artists = _entry_artists(raw)
         self.artist = str(raw.get("artist") or (self.artists[0] if self.artists else "")).strip()
@@ -143,6 +172,7 @@ class _Entry:
         bases = [browse_base_key(a) for a in self.artists[:2]]
         self.artist_bases = list(dict.fromkeys(b for b in bases if b))
         self.prefix = _strip(self.title_base)
+        self.plain_prefix = _plain_prefix(self.prefix)
 
 
 def _unavailable(e: _Entry) -> dict:
@@ -181,6 +211,9 @@ def _title_tier(entry_norm: str, cand_norm: str) -> str | None:
         return EXACT
     if _strip(entry_norm) == _strip(cand_norm):
         return PROBABLE
+    loose = _loose(_strip(entry_norm))
+    if loose and loose == _loose(_strip(cand_norm)):
+        return PROBABLE
     return None
 
 
@@ -202,6 +235,9 @@ def _artist_tier(entry_norms: list[str], cand_base: str, compiled) -> str | None
     for a in entry_norms[:2]:
         if strip_featured(a) == cand_stripped:
             return PROBABLE
+    loose_cands = {_loose(c) for c in [cand_norm, *(parts if len(parts) > 1 else [])]} - {""}
+    if any(_loose(a) in loose_cands for a in entry_norms[:2]):
+        return PROBABLE
     return None
 
 
@@ -263,8 +299,9 @@ async def _plex_held_flags(track_ids: list[str]) -> dict[str, bool]:
 
 
 async def match_entries(entries: list[dict]) -> list[dict]:
-    """Classify ``entries`` (``{title, artist, artists?, album?, duration_ms?}``)
-    against the live catalog, one result per entry in the input order:
+    """Classify ``entries`` (``{title, artist, artists?, album?, duration_ms?,
+    unavailable?}``) against the live catalog, one result per entry in the
+    input order (an entry marked ``unavailable`` is not probed):
     ``{state, track_id, plex_held, title, artist, album, duration_ms,
     entry_title, entry_artist}`` — the catalog's values for a matched row,
     the entry's own for an unavailable one."""
@@ -281,6 +318,10 @@ async def match_entries(entries: list[dict]) -> list[dict]:
         cand_rows: list[list[dict]] = []
         for e in chunk:
             exact: list[dict] = []
+            if e.premarked:
+                exact_rows.append(exact)
+                cand_rows.append([])
+                continue
             if e.title_base:
                 for ab in e.artist_bases:
                     exact.extend(await store.find_tracks_by_identity(e.title_base, ab))
@@ -290,6 +331,11 @@ async def match_entries(entries: list[dict]) -> list[dict]:
                 if e.prefix not in prefix_cache:
                     prefix_cache[e.prefix] = await store.find_tracks_by_title_prefix(e.prefix)
                 cands = prefix_cache[e.prefix]
+                if e.plain_prefix:
+                    if e.plain_prefix not in prefix_cache:
+                        prefix_cache[e.plain_prefix] = await store.find_tracks_by_title_prefix(e.plain_prefix)
+                    seen = {r["identity"] for r in cands}
+                    cands = cands + [r for r in prefix_cache[e.plain_prefix] if r["identity"] not in seen]
             cand_rows.append(cands)
         picks = await asyncio.to_thread(_classify_chunk, chunk, exact_rows, cand_rows, compiled)
         for e, pick in zip(chunk, picks):

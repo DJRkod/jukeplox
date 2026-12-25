@@ -1857,6 +1857,65 @@ document.getElementById('btn-cancel-subsonic').addEventListener('click', () => {
 });
 document.getElementById('btn-connect-subsonic').addEventListener('click', connectSubsonic);
 
+// YouTube key (Setup → Settings): its own Save and Clear against
+// /admin/youtube-key, outside Save Settings and the unsaved-changes count (the
+// input is not in the settings field registry). Save stays disabled while the
+// field is empty or a check is running; the key is checked with Google once
+// and a refused key is not stored. Wrapped so it adds no top-level names.
+(() => {
+  const input = document.getElementById('youtube-key');
+  const save = document.getElementById('btn-save-youtube-key');
+  const clear = document.getElementById('btn-clear-youtube-key');
+  const err = document.getElementById('youtube-key-error');
+  if (!input || !save || !clear || !err) return;
+  let busy = false;
+  const sync = () => { save.disabled = busy || !input.value.trim(); };
+  // A stored key shows as the field's placeholder plus Clear; it is never served.
+  const showSet = (isSet) => {
+    clear.hidden = !isSet;
+    input.placeholder = isSet ? 'Key saved \u2014 paste to replace' : 'Google API key';
+  };
+  const fail = (text) => { err.textContent = text; err.hidden = false; };
+  save.addEventListener('click', async () => {
+    const key = input.value.trim();
+    if (!key || busy) return;
+    busy = true; sync(); save.textContent = 'Checking…'; err.hidden = true;
+    try {
+      const resp = await fetch('/admin/youtube-key', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ key }),
+      });
+      if (!resp.ok) {
+        let cat = 'unreachable', msg = '';
+        try { const e = await resp.json(); if (e.detail) { cat = e.detail.category || cat; msg = e.detail.message || ''; } } catch {}
+        fail(cat === 'key_restricted' ? (msg || 'This key\'s application restriction blocks this server. Set it to None.')
+          : cat === 'key_refused' ? (msg || 'Google refused this key. Check that the YouTube Data API v3 is enabled for it.')
+          : cat === 'quota' ? (msg || 'YouTube\'s daily limit for this key is used up, try tomorrow.')
+          : (msg || 'YouTube could not be reached, try again in a minute.'));
+        return;
+      }
+      input.value = '';
+      input.dispatchEvent(new Event('input', { bubbles: true }));   // the unsaved count drops
+      showSet(true);
+      showToast('YouTube key saved — open pages pick it up on their next load');
+    } catch {
+      fail('Couldn’t reach the jukebox. Check the connection and try again.');
+    } finally { busy = false; save.textContent = 'Save key'; sync(); }
+  });
+  input.addEventListener('input', sync);
+  input.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); save.click(); } });
+  clear.addEventListener('click', async () => {
+    if (!confirm('Clear the YouTube key? Guests can no longer load YouTube playlist links.')) return;
+    err.hidden = true;
+    try {
+      const resp = await fetch('/admin/youtube-key', { method: 'DELETE' });
+      if (!resp.ok) throw new Error('clear failed');
+      showSet(false);
+      showToast('YouTube key cleared');
+    } catch { fail('Couldn’t clear the key. Try again.'); }
+  });
+  sync();
+})();
+
 // "Connect Emby" reveals its inline form; Cancel hides it; Connect submits.
 document.getElementById('btn-connect-emby-toggle').addEventListener('click', () => {
   const form = document.getElementById('emby-connect-form');
@@ -2153,6 +2212,11 @@ async function loadSettings() {
     if (grc) grc.checked = s.guest_radio_control === true;
     const gba = document.getElementById('guest-bulk-add');
     if (gba) gba.checked = s.guest_bulk_add === true;
+    // YouTube key: only whether one is stored ever reaches the page.
+    const ykClear = document.getElementById('btn-clear-youtube-key');
+    if (ykClear) ykClear.hidden = s.youtube_key_set !== true;
+    const ykField = document.getElementById('youtube-key');
+    if (ykField) ykField.placeholder = s.youtube_key_set === true ? 'Key saved \u2014 paste to replace' : 'Google API key';
     ['genre', 'years', 'mostplayed', 'recentlyadded', 'highestrated', 'playlist'].forEach(f => {
       const el = document.getElementById('facet-' + f);
       if (el) el.checked = s['facet_' + f] !== false;
@@ -2219,6 +2283,11 @@ async function loadSettings() {
 }
 
 document.getElementById('btn-save-settings').addEventListener('click', async () => {
+  // A typed YouTube key rides along with any Save (this button and the
+  // unsaved-changes bar both land here); it goes through its own route.
+  const ykTyped = document.getElementById('youtube-key');
+  const ykSaveBtn = document.getElementById('btn-save-youtube-key');
+  if (ykTyped && ykTyped.value.trim() && ykSaveBtn && !ykSaveBtn.disabled) ykSaveBtn.click();
   const endBehavior = document.querySelector('[name=end-behavior]:checked').value;
   const railMode = document.querySelector('[name=rail-mode]:checked').value;
   const defaultView = document.querySelector('[name=default-view]:checked').value;
@@ -2572,6 +2641,7 @@ document.querySelectorAll('[name=rail-alpha-mode]').forEach(r => r.addEventListe
   // and their own endpoints. They are counted here so the bar tells the truth
   // about everything outstanding, and its Save drives their Save buttons too.
   const EDITORS = '__editors';
+  const YOUTUBE_KEY = '__youtube_key';
 
   let base = null;
 
@@ -2661,14 +2731,17 @@ document.querySelectorAll('[name=rail-alpha-mode]').forEach(r => r.addEventListe
     document.querySelectorAll('#settings .panel-row, #output .panel-row').forEach(row => {
       if (row.dataset.saveTagged) return;
       const instant = row.dataset.saveMode === 'instant';
+      // A row with its own Save button (the YouTube key): neither instant nor
+      // part of Save Settings, so it says so in the same tag recipe.
+      const own = row.dataset.saveMode === 'own';
       const deferred = FIELDS.some(f => rowFor(f) === row);
-      if (!instant && !deferred) return;
+      if (!instant && !deferred && !own) return;
       row.dataset.saveTagged = '1';
       const lead = row.querySelector('label');
       if (lead) {
         const tag = document.createElement('span');
         tag.className = 'save-tag ' + (instant ? 'is-instant' : 'is-deferred');
-        tag.textContent = instant ? 'instant' : 'needs save';
+        tag.textContent = instant ? 'instant' : own ? 'own save' : 'needs save';
         lead.appendChild(tag);
       }
       if (!instant) {
@@ -2709,6 +2782,12 @@ document.querySelectorAll('[name=rail-alpha-mode]').forEach(r => r.addEventListe
     });
     rowOf[EDITORS] = idOf(editorsRow());
     if (typeof editorsDirty !== 'undefined' && editorsDirty) dirty.push(EDITORS);
+    // A key typed but not yet saved is outstanding too (its own Save sends it).
+    const ykInput = document.getElementById('youtube-key');
+    if (ykInput) {
+      rowOf[YOUTUBE_KEY] = idOf(ykInput.closest('.panel-row'));
+      if (ykInput.value.trim()) dirty.push(YOUTUBE_KEY);
+    }
 
     const out = pendingUnits(GROUPS, rowOf, dirty);
 
@@ -2788,6 +2867,8 @@ document.querySelectorAll('[name=rail-alpha-mode]').forEach(r => r.addEventListe
         if (ex) ex.click();
       }
     } else if (e.target.closest('#pending-cancel')) {
+      const yk = document.getElementById('youtube-key');
+      if (yk) { yk.value = ''; yk.dispatchEvent(new Event('input', { bubbles: true })); }
       // Re-reading is the restore: it rewrites every field from the server and
       // re-publishes the baseline, so there is one definition of "original".
       loadSettings();
@@ -3265,7 +3346,7 @@ function renderExternalConfig(card) {
   if (!el) return;
   const inp = 'padding:.3rem;background:var(--surface2);color:var(--text);border:1px solid var(--border);border-radius:4px';
   el.innerHTML =
-    `<details style="margin-top:.4rem"><summary style="cursor:pointer;font-size:.8rem;color:#aaa">Configure server…</summary>
+    `<details class="settings-disclosure"><summary>Configure server…</summary>
        <div style="display:flex;flex-direction:column;gap:.35rem;margin-top:.4rem;font-size:.8rem;max-width:22rem">
          <label><input type="radio" name="snap-mode" value="embedded" checked> Embedded (built-in server)</label>
          <label><input type="radio" name="snap-mode" value="external"> External server</label>

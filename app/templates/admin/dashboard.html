@@ -119,6 +119,15 @@
     .btn-danger:hover { background: #991b1b; }
     .btn-primary { background: var(--accent); color: var(--on-accent); }
     .btn-primary:hover { background: var(--accent-strong); }
+    .btn:disabled:not(.btn-icon) { opacity: .5; cursor: default; }
+    .btn-primary:disabled:hover { background: var(--accent); }
+    /* Secondary action beside a primary one (Cancel, Clear, Rescan): one recipe
+       instead of an inline style per button; the inset ring keeps it the same
+       height as a borderless primary. */
+    .btn-secondary { background: var(--surface2); color: var(--text); box-shadow: inset 0 0 0 1px var(--border); }
+    /* A disclosure inside a settings card (the YouTube key steps, "Configure server…"). */
+    .settings-disclosure { margin-top: .4rem; }
+    .settings-disclosure > summary { cursor: pointer; font-size: .8rem; color: var(--muted); }
     /* Scoped to #volume-slider (the only range input here): a bare
        input[type=range] selector has attribute-specificity (0,1,1) that beat
        .np-progress-bar (0,1,0), capping the SEEK bar at 140px too. */
@@ -228,10 +237,13 @@
     #settings .field-prose { font-size: .9rem; line-height: 1.7; color: var(--muted); }
     #settings .field-note { font-style: italic; color: var(--muted); opacity: .85; }
     /* text inputs were unstyled (raw browser default) — match number/select. */
-    #settings input[type=text] { background: var(--surface2); border: 1px solid var(--border); color: var(--text);
+    #settings input[type=text], #settings input[type=password] { background: var(--surface2); border: 1px solid var(--border); color: var(--text);
       border-radius: 6px; padding: .4rem .7rem; font-size: .85rem; }
     #settings input:focus, #settings select:focus { outline: none; border-color: var(--accent); }
     #settings .closing-fields { display: flex; flex-direction: column; gap: .45rem; }
+    /* The key row's controls, note and help wrap inside the control column
+       instead of dropping the whole group under the label. */
+    #youtube-key-row > .radio-group { flex: 1 1 18rem; min-width: 0; }
     /* Sources sub-blocks reuse the Setup subhead + input treatment (multi-source U14). */
     #libraries .settings-subhead { font-size: .7rem; letter-spacing: .14em; text-transform: uppercase;
       color: var(--accent); font-weight: 600; opacity: .9; margin: 1.1rem 0 .6rem; }
@@ -666,7 +678,7 @@
            from the output_session WS event / /admin/queue snapshot field. -->
       <div id="output-outage-banner" style="display:none;background:#3b1c1c;border:1px solid #7f3b3b;border-radius:6px;padding:.6rem .9rem;margin-bottom:.75rem;font-size:.85rem;line-height:1.5;color:#e8c4a8;align-items:center;gap:.75rem">
         <span id="output-outage-msg" style="flex:1"></span>
-        <button class="btn btn-sm" id="btn-outage-resume" style="flex-shrink:0;background:var(--surface2);color:var(--text);border:1px solid var(--border)">Resume</button>
+        <button class="btn btn-sm btn-secondary" id="btn-outage-resume" style="flex-shrink:0">Resume</button>
       </div>
       <div id="np-panel"></div>
       <div id="np-progress"></div>
@@ -685,7 +697,7 @@
           <span id="vol-label" style="font-size:.8rem;color:#888">50%</span>
         </div>
         <span id="protocol-label" style="display:none;font-size:.75rem;color:#888;margin-left:.5rem"></span>
-        <button class="btn btn-sm" id="btn-no-audio" style="display:none;margin-left:auto;background:var(--surface2);color:var(--text);border:1px solid var(--border);font-size:.8rem" title="Click if no audio is coming out of the AirPlay speaker — falls back to AirPlay 1 for this device">No audio?</button>
+        <button class="btn btn-sm btn-secondary" id="btn-no-audio" style="display:none;margin-left:auto" title="Click if no audio is coming out of the AirPlay speaker — falls back to AirPlay 1 for this device">No audio?</button>
       </div>
     </section>
 
@@ -797,8 +809,8 @@
       <div id="mdns-unavailable-banner" style="display:none;background:#3b1c1c;border:1px solid #7f3b3b;border-radius:6px;padding:.75rem 1rem;margin-bottom:.75rem;font-size:.85rem;line-height:1.5">
         <span id="mdns-banner-msg" style="color:#f3c0c0"></span>
         <div style="margin-top:.5rem;display:flex;gap:.5rem;align-items:center">
-          <button class="btn btn-sm" id="btn-retry-discovery" style="background:var(--surface2);color:var(--text);border:1px solid var(--border)">Retry Discovery</button>
-          <button class="btn btn-sm" id="btn-dismiss-mdns-banner" style="background:transparent;color:var(--muted);border:1px solid var(--border)">Dismiss</button>
+          <button class="btn btn-sm btn-secondary" id="btn-retry-discovery">Retry Discovery</button>
+          <button class="btn btn-sm btn-secondary" id="btn-dismiss-mdns-banner">Dismiss</button>
         </div>
       </div>
       <!-- Offline-device warning (discovery plan U6, R3/D5): active output
@@ -810,8 +822,8 @@
         <label>via:</label>
         <select id="connection-select"></select>
         <button class="btn btn-primary btn-sm" id="btn-apply-output">Apply</button>
-        <button class="btn btn-sm" id="btn-scan-output">Scan</button>
-        <button class="btn btn-sm" id="btn-retest-ap2" style="display:none;background:var(--surface2);color:var(--text);border:1px solid var(--border);font-size:.85rem" title="Re-run the AirPlay 2 probe for this device (use after a speaker firmware update)">↻ Re-test AP2</button>
+        <button class="btn btn-sm btn-secondary" id="btn-scan-output">Scan</button>
+        <button class="btn btn-sm btn-secondary" id="btn-retest-ap2" style="display:none" title="Re-run the AirPlay 2 probe for this device (use after a speaker firmware update)">↻ Re-test AP2</button>
       </div>
       <div id="output-device-hint" style="display:none; margin-top:.5rem; color:#bbb; font-size:.9rem;"></div>
       <!-- Gapless playback (2026-07-11 supervisor plan U5; relocated out of
@@ -895,8 +907,7 @@
         <button class="btn btn-primary btn-sm" id="btn-connect-subsonic-toggle">Connect Subsonic</button>
         <button class="btn btn-primary btn-sm" id="btn-connect-emby-toggle">Connect Emby</button>
         <button class="btn btn-primary btn-sm" id="btn-connect-local-toggle">Connect Local Folder</button>
-        <button class="btn btn-sm" id="btn-rescan-sources"
-                style="background:var(--surface2);color:var(--text);border:1px solid var(--border)">Rescan</button>
+        <button class="btn btn-sm btn-secondary" id="btn-rescan-sources">Rescan</button>
         <span id="plex-connect-spinner" style="display:none;font-size:.85rem;color:#888">Waiting for Plex authorization…</span>
         <span id="plex-connect-error" style="display:none;font-size:.85rem;color:#f87171"></span>
         <span id="index-status" class="muted" style="font-size:.8rem;color:#888"></span>
@@ -914,8 +925,7 @@
                  autocomplete="current-password" style="width:140px">
           <input id="jf-name" type="text" placeholder="Name (optional)" style="width:140px">
           <button class="btn btn-primary btn-sm" id="btn-connect-jellyfin">Connect</button>
-          <button class="btn btn-sm" id="btn-cancel-jellyfin"
-                  style="background:var(--surface2);color:var(--text);border:1px solid var(--border)">Cancel</button>
+          <button class="btn btn-sm btn-secondary" id="btn-cancel-jellyfin">Cancel</button>
         </div>
         <span id="jf-connect-error" style="display:none;font-size:.85rem;color:#f87171;margin-top:.4rem"></span>
       </div>
@@ -936,8 +946,7 @@
                  style="width:140px">
           <input id="subsonic-name" type="text" placeholder="Name (optional)" style="width:140px">
           <button class="btn btn-primary btn-sm" id="btn-connect-subsonic">Connect</button>
-          <button class="btn btn-sm" id="btn-cancel-subsonic"
-                  style="background:var(--surface2);color:var(--text);border:1px solid var(--border)">Cancel</button>
+          <button class="btn btn-sm btn-secondary" id="btn-cancel-subsonic">Cancel</button>
         </div>
         <p class="muted" style="font-size:.8rem;color:#888;margin:.45rem 0 0">
           Enter your server's <strong>API key</strong> if it supports one (Navidrome:
@@ -961,8 +970,7 @@
                  autocomplete="current-password" style="width:140px">
           <input id="emby-name" type="text" placeholder="Name (optional)" style="width:140px">
           <button class="btn btn-primary btn-sm" id="btn-connect-emby">Connect</button>
-          <button class="btn btn-sm" id="btn-cancel-emby"
-                  style="background:var(--surface2);color:var(--text);border:1px solid var(--border)">Cancel</button>
+          <button class="btn btn-sm btn-secondary" id="btn-cancel-emby">Cancel</button>
         </div>
         <span id="emby-connect-error" style="display:none;font-size:.85rem;color:#f87171;margin-top:.4rem"></span>
       </div>
@@ -976,8 +984,7 @@
                  style="flex:1;min-width:260px">
           <input id="local-name" type="text" placeholder="Name (optional)" style="width:140px">
           <button class="btn btn-primary btn-sm" id="btn-connect-local">Connect</button>
-          <button class="btn btn-sm" id="btn-cancel-local"
-                  style="background:var(--surface2);color:var(--text);border:1px solid var(--border)">Cancel</button>
+          <button class="btn btn-sm btn-secondary" id="btn-cancel-local">Cancel</button>
         </div>
         <span id="local-connect-error" style="display:none;font-size:.85rem;color:#f87171;margin-top:.4rem"></span>
       </div>
@@ -1227,6 +1234,31 @@
           <span class="field-note" id="guest-bulk-add-note">(only while the Playlist tab below is shown to guests)</span>
         </div>
       </div>
+      <!-- YouTube playlist links: the host's Google API key. It has its own
+           Save and Clear (POST/DELETE /admin/youtube-key) and is not part of
+           Save Settings: the key is never served back, so the batched form
+           could only ever hold an empty field. -->
+      <div class="panel-row" id="youtube-key-row" data-save-mode="own">
+        <label for="youtube-key">YouTube links:</label>
+        <div class="radio-group">
+          <input id="youtube-key" type="password" autocomplete="off" spellcheck="false"
+                 placeholder="Google API key" aria-label="YouTube Data API key" style="width:260px;max-width:100%">
+          <button type="button" class="btn btn-primary btn-sm" id="btn-save-youtube-key" disabled>Save key</button>
+          <button type="button" class="btn btn-sm btn-secondary" id="btn-clear-youtube-key" hidden>Clear</button>
+          <button type="button" class="info-i" title="Lets you and your guests paste a YouTube or YouTube Music playlist link on the Playlist tab. Saving checks the key with Google once; a key that fails is not stored. Open pages pick up a change on their next load.">&#9432;</button>
+          <div><span class="field-note">(the key needs the YouTube Data API v3 enabled and no application restriction)</span></div>
+          <details class="settings-disclosure">
+            <summary>How do I get a key?</summary>
+            <ol class="field-prose">
+              <li>Open the Google Cloud console (console.cloud.google.com) and create a project; any name works.</li>
+              <li>APIs &amp; Services &rarr; Library &rarr; YouTube Data API v3 &rarr; Enable.</li>
+              <li>APIs &amp; Services &rarr; Credentials &rarr; Create credentials &rarr; API key.</li>
+              <li>Edit the key: Application restrictions: None. API restrictions: Restrict key &rarr; YouTube Data API v3. Save, then paste the key here.</li>
+            </ol>
+          </details>
+          <div id="youtube-key-error" class="reject-detail" role="alert" hidden></div>
+        </div>
+      </div>
       <div class="panel-row">
         <label>Browse tabs for guests:</label>
         <div class="radio-group">
@@ -1250,7 +1282,7 @@
       <p class="rule-help">Strings in a rule are treated as identical by Browse and Search. Displayed names never change.</p>
       <div id="pattern-rule-list"></div>
       <div class="panel-row">
-        <button class="btn btn-sm" id="btn-add-pattern-rule">Add Rule</button>
+        <button class="btn btn-sm btn-secondary" id="btn-add-pattern-rule">Add Rule</button>
         <button class="btn btn-primary btn-sm" id="btn-save-pattern-rules">Save Rules</button>
       </div>
     </section>
@@ -1262,7 +1294,7 @@
       <p class="rule-help">Artists whose name exactly matches an entry are hidden from Browse by Artist only.</p>
       <div id="exclusion-list"></div>
       <div class="panel-row">
-        <button class="btn btn-sm" id="btn-add-exclusion">Add Rule</button>
+        <button class="btn btn-sm btn-secondary" id="btn-add-exclusion">Add Rule</button>
         <button class="btn btn-primary btn-sm" id="btn-save-exclusions">Save Exclusions</button>
       </div>
     </section>
@@ -1302,7 +1334,7 @@
 <div id="pending-bar" role="status" aria-live="polite">
   <span class="pending-count" id="pending-count"></span>
   <button class="btn btn-primary btn-sm" id="pending-save">Save</button>
-  <button class="btn btn-sm" id="pending-cancel">Cancel</button>
+  <button class="btn btn-sm btn-secondary" id="pending-cancel">Cancel</button>
 </div>
 <div class="overflow-overlay" id="overflow-overlay"></div>
 <div class="overflow-menu" id="overflow-menu">

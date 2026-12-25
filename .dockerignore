@@ -13,3 +13,4 @@ tests/
 data/
 *.md
 .env
+.secrets/

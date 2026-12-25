@@ -45,6 +45,7 @@ AGENTS.md
 
 # Local runtime state / secrets (belt-and-suspenders — should never be tracked)
 secret.key
+.secrets/
 *.db
 *.sqlite
 *.sqlite3

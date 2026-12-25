@@ -94,6 +94,9 @@ Open `http://<IP>` and:
    in the background — search fills in as it runs. (Per-server key/password details, and
    casting from OpenSubsonic, are in the README.)
 3. Pick a speaker under **Setup → Output**.
+4. (Optional) To let guests paste YouTube playlist links on the Playlist tab, add a free
+   Google API key under **Setup → Settings → YouTube links**. How to create one:
+   [YouTube Data API key](README.md#youtube-data-api-key) in the README.
 
 Share `http://<IP>` with guests — no app or password needed.
 

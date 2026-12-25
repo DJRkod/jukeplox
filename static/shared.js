@@ -138,6 +138,7 @@ function mountAppearance(opts) {
     // the tap for a guest when off. Server route (U7) is the real enforcement.
     guest_radio_control: false,
     guest_bulk_add: false,
+    youtube_links: false,
     // Rating display style (2026-06-27 plan U3): install-wide look for the 0–5
     // rating, applied as a :root[data-rating-style] attribute; CSS in rail.css
     // restyles every .trk-pip. Default stars (also the bare-CSS default).
@@ -211,7 +212,7 @@ function mountAppearance(opts) {
       // so push defaults directly; the handle no-ops for the admin page.
       if (h && h.setGuestVisibility) h.setGuestVisibility(
         defaults.ratings_visible_to_guests, defaults.tags_visible_to_guests, defaults.browse_facets,
-        defaults.guest_radio_control, defaults.guest_bulk_add);
+        defaults.guest_radio_control, defaults.guest_bulk_add, defaults.youtube_links);
       // Radio Mode (plan U10): push the guest-control flag to the playback
       // handle's radio now-playing surface too (dims the control-adjacent
       // affordance when off). No-ops on admin (authMode:'admin' → always allowed).
@@ -250,6 +251,8 @@ function mountAppearance(opts) {
           defaults.guest_radio_control = data.guest_radio_control;
         if (typeof data.guest_bulk_add === 'boolean')
           defaults.guest_bulk_add = data.guest_bulk_add;
+        if (typeof data.youtube_links === 'boolean')
+          defaults.youtube_links = data.youtube_links;
         // Rating display style (plan U3): validate against the known set.
         if (data.rating_style === 'stars' || data.rating_style === 'dots' || data.rating_style === 'bars')
           defaults.rating_style = data.rating_style;
@@ -675,6 +678,7 @@ function createSortControl({ id, options, value, onChange, label, ariaLabel, wra
     if (isOpen()) return;
     pop.hidden = false;
     pop.classList.remove('jp-rt');
+    pop.style.left = ''; pop.style.right = ''; pop.style.maxWidth = '';
     trigger.setAttribute('aria-expanded', 'true');
     setActive(Math.max(0, opts.findIndex(([v]) => v === current)), false);
     document.addEventListener('click', onDocClick, true);
@@ -683,6 +687,13 @@ function createSortControl({ id, options, value, onChange, label, ariaLabel, wra
     requestAnimationFrame(() => {
       if (!isOpen()) return;
       if (pop.getBoundingClientRect().right > window.innerWidth - 8) pop.classList.add('jp-rt');
+      // A panel wider than the space beside the trigger must not run off the
+      // left edge either (a phone with long option names): pin it 8px in.
+      if (pop.getBoundingClientRect().left < 8) {
+        pop.style.maxWidth = (window.innerWidth - 16) + 'px';
+        pop.style.right = 'auto';
+        pop.style.left = (8 - wrap.getBoundingClientRect().left) + 'px';
+      }
       // Scroll the PANEL, never an ancestor — scrolling the document is what
       // made the removed scroll-into-view call expensive. No-op unless the
       // panel actually overflows its max-height (8 orders against 60vh).
