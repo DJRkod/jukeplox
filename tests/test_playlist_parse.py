@@ -316,3 +316,26 @@ def test_empty_input_is_empty_or_unreadable():
     with pytest.raises(PlaylistParseError) as info:
         parse_export(b"   \n")
     assert info.value.category in {"empty", "unreadable"}
+
+
+def test_uploaded_entries_are_never_premarked_unavailable():
+    [pl] = parse_export(_load("watsonbox.csv"))
+    assert all(e.unavailable is False for e in pl.entries)
+    assert pl.entries[0].to_dict()["unavailable"] is False
+
+
+def test_an_uploaded_playlist_carries_no_source_marker():
+    [pl] = parse_export(_load("watsonbox.csv"))
+    d = pl.to_dict()
+    assert "source" not in d and "source_id" not in d
+
+
+def test_a_sourced_playlist_serialises_its_marker():
+    from app.playlist.parse import ParsedPlaylist, PlaylistEntry
+    pl = ParsedPlaylist(name="Rooftop Party Mix",
+                        entries=[PlaylistEntry(title="Deleted video", artist=None, unavailable=True)],
+                        source="youtube", source_id="PLfictional0123456789")
+    d = pl.to_dict()
+    assert d["source"] == "youtube"
+    assert d["source_id"] == "PLfictional0123456789"
+    assert d["entries"][0]["unavailable"] is True

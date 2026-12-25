@@ -1,20 +1,27 @@
-"""Playlist tab routes: upload a Spotify export file, match its entries.
+"""Playlist tab routes: load a playlist from an export file or a YouTube link,
+match its entries.
 
-Two public routes with the same no-auth posture as the other guest browse
+Three public routes with the same no-auth posture as the other guest browse
 endpoints:
 
 * ``POST /api/playlist/import`` takes one multipart file, refuses it above
   the size cap before parsing, parses it in a worker thread, and returns the
   playlists it holds (a data download can hold many) so the browser can
   store the raw entries on the device and let the guest choose.
+* ``POST /api/playlist/youtube`` takes pasted text holding a YouTube or
+  YouTube Music playlist link and returns that playlist in the import
+  route's shape, marked with its source and identifier. It refuses personal
+  lists and non-playlist text before anything else, and refuses outright
+  when the host has stored no key.
 * ``POST /api/playlist/match`` takes stored entries and returns one
   classified row per entry, in order. The browser calls it every time the
   tab opens or a playlist is selected, so availability reflects the library
-  as it is now, not as it was when the file was loaded.
+  as it is now, not as it was when the playlist was loaded.
 
-The server keeps no playlist state and makes no outbound request on behalf
-of this tab; a pasted link is recognised in the browser only, to explain how
-to export.
+The server keeps no playlist state. This module makes no outbound request
+itself: the one outside read, a YouTube playlist through the official Data
+API with the host's key, is delegated to ``app.youtube``. A Spotify link is
+recognised in the browser only, to explain how to export.
 """
 
 from __future__ import annotations
@@ -31,6 +38,8 @@ from app.playlist.parse import (
     DEFAULT_CSV_NAME, MAX_ARTISTS, MAX_BYTES, MAX_ENTRIES, MAX_STRING, TOO_LARGE_MESSAGE,
     PlaylistParseError, parse_export,
 )
+from app.youtube.client import read_playlist
+from app.youtube.links import YouTubeReadError, extract_playlist_id
 
 router = APIRouter(tags=["playlist"])
 
@@ -60,6 +69,36 @@ async def import_playlist(file: UploadFile = File(...)):
     return {"playlists": out, "truncated": any(p.truncated for p in playlists)}
 
 
+# Pasted text can carry a share-sheet sentence around the link.
+MAX_LINK_TEXT = 2048
+
+# Status per YouTube failure: the guest's own input, a playlist that is not
+# there, a host that has not enabled links, or YouTube failing the server.
+_YOUTUBE_STATUS = {
+    "not_playlist": 400, "personal_list": 400, "empty": 400,
+    "not_found": 404, "no_key": 403,
+    "key_refused": 502, "quota": 502, "unreachable": 502,
+}
+
+
+class YouTubeLinkRequest(BaseModel):
+    url: str = Field(..., min_length=1, max_length=MAX_LINK_TEXT)
+
+
+@router.post("/api/playlist/youtube")
+async def youtube_playlist(body: YouTubeLinkRequest):
+    try:
+        playlist_id = extract_playlist_id(body.url)
+        key = await database.get_youtube_api_key()
+        if not key:
+            raise YouTubeReadError("no_key")
+        p = await read_playlist(playlist_id, key)
+    except YouTubeReadError as e:
+        category = e.category if e.category in _YOUTUBE_STATUS else "unreachable"
+        raise _error(_YOUTUBE_STATUS[category], category, e.message)
+    return {"playlists": [p.to_dict()], "truncated": p.truncated}
+
+
 class MatchEntry(BaseModel):
     title: str | None = Field(default=None, max_length=MAX_STRING)
     artist: str | None = Field(default=None, max_length=MAX_STRING)
@@ -67,7 +106,9 @@ class MatchEntry(BaseModel):
     primary_artist: str | None = Field(default=None, max_length=MAX_STRING)
     album: str | None = Field(default=None, max_length=MAX_STRING)
     duration_ms: int | None = Field(default=None, ge=0)
-
+    # Marked by the server when the playlist was read (a full-album upload, a
+    # removed video): shown unavailable without matching.
+    unavailable: bool = False
 
     # Entries stored on a device before the cap existed, or built by hand,
     # must keep matching: truncate rather than reject.

@@ -48,6 +48,7 @@
 /admin/surprise/recent
 /admin/track-rating
 /admin/track-tags
+/admin/youtube-key
 /api/appearance
 /api/art
 /api/browse/albums
@@ -69,6 +70,7 @@
 /api/playback/position
 /api/playlist/import
 /api/playlist/match
+/api/playlist/youtube
 /api/queue
 /api/queue/batch
 /api/queue/surprise

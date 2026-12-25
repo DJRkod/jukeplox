@@ -1954,6 +1954,27 @@ async def set_sealed_setting(key: str, plaintext: str | None) -> None:
     await set_setting(key, secrets.seal(plaintext) or "")
 
 
+YOUTUBE_KEY_SETTING = "youtube_api_key"
+
+
+async def get_youtube_api_key() -> str | None:
+    """The host's YouTube Data API key, opened from its sealed setting. An
+    absent, cleared or unopenable value reads as ``None`` (links then behave
+    as if no key was ever entered)."""
+    return (await get_sealed_setting(YOUTUBE_KEY_SETTING)) or None
+
+
+async def set_youtube_api_key(key: str | None) -> None:
+    """Seal and store the key; ``None`` or ``""`` clears it."""
+    await set_sealed_setting(YOUTUBE_KEY_SETTING, key)
+
+
+async def youtube_key_set() -> bool:
+    """Whether a usable key is stored. Opens the seal, so a key that can no
+    longer be decrypted reports False."""
+    return bool(await get_youtube_api_key())
+
+
 async def get_zone_volume(backend_type: str, group_id: str) -> float | None:
     """Persisted per-group zone volume (0..1) under
     ``zone_vol:{backend}:{group_id}``, or None when unset (a corrupted value also

@@ -4168,7 +4168,9 @@
   // in this browser (localStorage); the raw entries are stored and re-matched
   // on the first render and whenever a playlist is loaded or picked, so a
   // library rescan is reflected on reload. The server never contacts Spotify:
-  // a pasted link is recognised here only, to explain how to export.
+  // a pasted Spotify link is recognised here only, to explain how to export.
+  // A pasted YouTube playlist link is read by the server through YouTube's
+  // Data API with the host's key, then stored and matched like an upload.
   const _PL_KEY = 'jukeplox.playlists';
   const _PL_SHOWN_KEY = 'jukeplox.playlists.shown';
   const _PL_CAP = 10;
@@ -4177,22 +4179,45 @@
   // optional locale segment, the spotify: URI, or a spotify.link short link.
   // No lookbehind, so the regression pin can run the pattern in Python.
   const _PL_URL_IN_TEXT = /(?:^|[\s(\[])(?:(?:https?:\/\/)?open\.spotify\.com\/(?:intl-[a-z]{2}(?:-[a-z]{2})?\/)?playlist\/[A-Za-z0-9]{22}(?:[?#]\S*)?|spotify:playlist:[A-Za-z0-9]{22}|https?:\/\/spotify\.link\/[A-Za-z0-9]+(?:[?#]\S*)?)(?![A-Za-z0-9])/i;
+  // YouTube and YouTube Music links, bare or inside pasted text: any
+  // youtube.com subdomain or youtu.be address. A playlist link (list= in the
+  // query) is read; any other YouTube link still goes to the tab, where the
+  // server's not-a-playlist sentence explains it instead of an empty search.
+  // The first group is the link itself. No lookbehind, so the regression pin
+  // can run the pattern in Python.
+  const _PL_YT_IN_TEXT = /(?:^|[\s(\[])((?:https?:\/\/)?(?:[a-z0-9-]+\.)*(?:youtube\.com|youtu\.be)\/[^\s]*)/i;
   // Matched rows cached per playlist against the catalog version (stamp plus
   // pattern-rules digest): a reload or a picker switch opens instantly; a
   // rescan, a rule save or a same-name re-upload re-matches.
   const _PL_MATCH_KEY = 'jukeplox.playlists.matches';
   const _PL_MATCH_CAP = 3;
   const _PL_CHUNK = 25;           // rows per match request
-  const _PL_GUIDE = 'That looks like a Spotify link. Jukeplox can\u2019t read links \u2014 '
+  const _PL_GUIDE = 'That looks like a Spotify link. Jukeplox can\u2019t read Spotify links \u2014 '
     + 'upload an export of the playlist instead.';
   const _PL_LEAD = 'Upload a playlist export to see which of its tracks are here, in order, ready to queue. '
     + 'It stays on this device; Jukeplox never contacts Spotify.';
+  // With a YouTube key stored the lead names both ways in.
+  const _PL_LEAD_BOTH = 'Upload a playlist export or paste a YouTube playlist link to see which of its tracks '
+    + 'are here, in order, ready to queue. Playlists stay on this device; the jukebox reads YouTube links '
+    + 'and never contacts Spotify.';
+  // A YouTube link pasted while the host has stored no key.
+  const _PL_YT_NO_KEY = 'That looks like a YouTube playlist. The host hasn\u2019t enabled YouTube links on this jukebox.';
+  const _PL_YT_NO_KEY_ADMIN = 'That looks like a YouTube playlist. Add a YouTube API key in Setup \u2192 Settings '
+    + '\u2192 YouTube links to read it.';
+  // The server words key and quota failures for guests ("the host's key");
+  // the host reading them on the admin page gets these instead.
+  const _PL_YT_ADMIN_MESSAGES = {
+    key_refused: 'YouTube refused your key. Check it in Setup \u2192 Settings \u2192 YouTube links.',
+    quota: 'Your YouTube key\u2019s daily limit is used up; it resets at midnight Pacific time.',
+  };
+  const _PL_YT_READING = 'Reading the YouTube playlist\u2026';
   let _plGen = 0;
   let _plRendered = false;        // first render started; paints are gated on this, not on visibility
   let _plLoading = new Map();
   let _plRows = null;
   let _plSummaryEl = null;
   let _plShowGuide = false;
+  let _plPendingLink = null;      // a YouTube link from the search box, read when the view renders or activates
   let _plUndoKey = null;          // playlist key whose Undo toast is pending, if any
   let _plAddAllBusy = false;      // a bulk add is in flight; rebuilt buttons stay disabled
   let _plJustAdded = 0;           // count from the last bulk add, shown until the next render
@@ -4213,12 +4238,17 @@
     load() { return _lsList(_PL_KEY); },
     _write(list) { _lsWrite(_PL_KEY, list); },
     keyFor(name) { return (name || '').trim().toLowerCase().replace(/\s+/g, ' ') || 'playlist'; },
-    // A playlist with the same normalised name replaces the earlier copy; the
-    // ten most recent are kept and the oldest evicted.
-    save(name, entries, truncated) {
-      const key = this.keyFor(name);
+    // An uploaded playlist is keyed by its normalised name and a YouTube one by
+    // its playlist identifier, so the two never replace each other. The same
+    // key replaces the earlier copy; the ten most recent are kept and the
+    // oldest evicted.
+    keyForSource(youtubeId) { return youtubeId ? 'yt:' + youtubeId : null; },
+    save(name, entries, truncated, youtubeId) {
+      const key = this.keyForSource(youtubeId) || this.keyFor(name);
       const list = this.load().filter(p => p.key !== key);
-      list.unshift({ key, name, loaded_at: Date.now(), truncated: !!truncated, entries });
+      const record = { key, name, loaded_at: Date.now(), truncated: !!truncated, entries };
+      if (youtubeId) { record.source = 'youtube'; record.source_id = youtubeId; }
+      list.unshift(record);
       this._write(list.slice(0, _PL_CAP));
       return { key, evicted: list.slice(_PL_CAP) };
     },
@@ -4299,9 +4329,10 @@
     summary.innerHTML = '<span class="pl-count"></span><span class="pl-bulk-slot"></span>';
     head.appendChild(summary);
     el.appendChild(head);
-    const card = _plIntakeCard(!lists.length || _plShowGuide);
+    const card = _plIntakeCard(!lists.length || _plShowGuide || !!_plPendingLink);
     if (_plShowGuide) { _plApplyLinkGuide(card); _plShowGuide = false; }
     el.appendChild(card);
+    if (_plPendingLink) _plConsumeLink(card);
     const addBtn = el.querySelector('.pl-add');
     if (addBtn) addBtn.setAttribute('aria-expanded', card.hidden ? 'false' : 'true');
     const host = document.createElement('div');
@@ -4329,7 +4360,7 @@
       const progress = document.createElement('div');
       progress.className = 'pl-progress';
       progress.innerHTML = '<div class="pl-progress-text"><span class="pl-progress-count"></span>'
-        + '<small>first time for this playlist</small></div><div class="pl-progress-bar"><i></i></div>';
+        + '<small>not matched on this device yet</small></div><div class="pl-progress-bar"><i></i></div>';
       host.appendChild(progress);
       const count = progress.querySelector('.pl-progress-count');
       const bar = progress.querySelector('.pl-progress-bar i');
@@ -4338,12 +4369,12 @@
       host.appendChild(rowsHost);
       const paint = (from) => {
         _plPaintRows(rowsHost, rows.slice(from));
-        count.innerHTML = `Matched <b>${rows.length} of ${total}</b>…`;
+        count.innerHTML = `Matched <b>${rows.length.toLocaleString()} of ${total.toLocaleString()}</b>…`;
         bar.style.width = total ? `${Math.round(100 * rows.length / total)}%` : '0%';
       };
       if (_plBulkAllowed()) {
         const wait = document.createElement('button');
-        wait.type = 'button'; wait.className = 'pl-addall jp-pill jp-pill-accent'; wait.disabled = true; wait.textContent = 'Matching…';
+        wait.type = 'button'; wait.className = 'pl-addall jp-pill jp-pill-accent'; wait.disabled = true; wait.textContent = 'Add tracks';
         summary.querySelector('.pl-bulk-slot').appendChild(wait);
       }
       paint(0);
@@ -4370,7 +4401,7 @@
         _plPartial = { key: shown.key, loaded_at: shown.loaded_at, version, rows };
         const slot = summary.querySelector('.pl-bulk-slot');
         if (slot) slot.innerHTML = '';   // nothing is matching any more
-        count.innerHTML = `Matched <b>${rows.length} of ${total}</b> — couldn’t finish. `;
+        count.innerHTML = `Matched <b>${rows.length.toLocaleString()} of ${total.toLocaleString()}</b> — couldn’t finish. `;
         progress.querySelector('small').textContent = 'Retry picks up where it stopped';
         summary.querySelector('.pl-count').textContent = '';
         const retry = document.createElement('button');
@@ -4390,7 +4421,10 @@
     const available = rows.filter(r => r.track_id).length;
     summary.querySelector('.pl-count').innerHTML =
       `<b>${available.toLocaleString()} of ${rows.length.toLocaleString()}</b> in the library`
-      + (shown.truncated ? `<span class="pl-cut">Cut at the first ${(1000).toLocaleString()} tracks — upload a shorter export for the rest.</span>` : '');
+      + (!shown.truncated ? ''
+        : shown.source === 'youtube'
+          ? `<span class="pl-cut">Cut at the first ${(1000).toLocaleString()} videos \u2014 split the playlist on YouTube to load the rest.</span>`
+          : `<span class="pl-cut">Cut at the first ${(1000).toLocaleString()} tracks — upload a shorter export for the rest.</span>`);
     _redecorateQueued();
   }
 
@@ -4404,6 +4438,9 @@
       onChange: (k) => { _playlistStore.setShown(k); renderPlaylistTab(); },
     });
     row.classList.add('pl-picker');
+    // Long YouTube titles are cut short in the trigger; the full name on hover.
+    const trig = row.querySelector('.jp-sortctl-trigger');
+    if (trig && shownName) trig.title = shownName;
     const add = document.createElement('button');
     add.type = 'button';
     add.className = 'pl-add jp-pill';
@@ -4480,11 +4517,17 @@
     const card = document.createElement('div');
     card.className = 'pl-intake';
     card.hidden = !open;
-    card.innerHTML = '<div class="pl-intake-title">Load a Spotify playlist</div>'
-      + '<p class="pl-guide pl-lead">' + _PL_LEAD + '</p>'
+    card.innerHTML = '<div class="pl-intake-title">Load a playlist</div>'
+      + '<p class="pl-guide pl-lead">' + (_config.youtubeLinks ? _PL_LEAD_BOTH : _PL_LEAD) + '</p>'
       + '<label class="pl-file"><input type="file" accept=".csv,.json,text/csv,application/json">'
       + '<span class="pl-file-btn">Load playlist file</span></label>'
-      + '<div class="pl-msg" role="status" aria-live="polite"></div>'
+      + '<form class="pl-link"' + (_config.youtubeLinks ? '' : ' hidden') + '>'
+      + '<label class="pl-guide" for="pl-link-input">Or paste a YouTube playlist link</label>'
+      + '<div class="pl-link-row"><input id="pl-link-input" class="pl-link-input" type="text" inputmode="url"'
+      + ' autocomplete="off" autocapitalize="off" spellcheck="false" aria-describedby="pl-msg"'
+      + ' placeholder="youtube.com/playlist?list=…">'
+      + '<button type="submit" class="pl-link-load jp-pill">Load link</button></div></form>'
+      + '<div class="pl-msg" id="pl-msg" role="status" aria-live="polite"></div>'
       + '<details class="pl-how"><summary>How do I get an export?</summary>'
       + '<p class="pl-guide"><b>Exportify</b> (exportify.net) on your phone: sign in, pick the playlist, tap Export, then upload the CSV here.</p>'
       + '<p class="pl-guide"><b>Spotify’s data download</b> (Account → Privacy → Download your data) arrives by email in a few days; upload its Playlist1.json.</p>'
@@ -4496,7 +4539,103 @@
       if (f) _plImportFile(f, card);
       input.value = '';
     });
+    const form = card.querySelector('.pl-link');
+    form.addEventListener('submit', (e) => {
+      e.preventDefault();
+      const text = form.querySelector('.pl-link-input').value.trim();
+      if (!text) return;
+      if (!_plYouTubeLinkIn(text) && _PL_URL_IN_TEXT.test(text)) { _plApplyLinkGuide(card); return; }
+      _plRestoreLead(card);   // an earlier Spotify or no-key line no longer applies
+      _plLoadLink(text, card, true);
+    });
     return card;
+  }
+
+  // The identifier in a pasted link, read here only to name the loading row
+  // and to ignore a second paste of a playlist that is already loading.
+  function _plYouTubeId(link) {
+    const m = /[?&]list=([A-Za-z0-9_-]+)/.exec(link || '');
+    return m ? m[1] : '';
+  }
+
+  function _plNoKeyText() {
+    return _config.authMode === 'admin' ? _PL_YT_NO_KEY_ADMIN : _PL_YT_NO_KEY;
+  }
+
+  // A YouTube link handed over from the search box. With no key stored the
+  // lead says so (no export instructions: they are for Spotify); otherwise the
+  // read starts. An unknown flag (appearance not loaded yet) tries the read and
+  // lets the server answer.
+  function _plConsumeLink(card) {
+    const link = _plPendingLink;
+    _plPendingLink = null;
+    const id = _plYouTubeId(link);
+    if (id && _config.youtubeLinks === false) { _plApplyLinkGuide(card, _plNoKeyText()); return; }
+    _plClearLinkGuide(card);
+    const field = card.querySelector('.pl-link-input');
+    if (field && _config.youtubeLinks) field.value = link;
+    _plLoadLink(link, card);
+  }
+
+  // Read a YouTube playlist through the server. While it reads, the picker
+  // shows a loading row under its own key, so a stored copy of the same
+  // playlist keeps its row until the new copy replaces it; a failure removes
+  // the loading row and leaves any stored copy as it was.
+  async function _plLoadLink(link, card, fromField) {
+    const id = _plYouTubeId(link);
+    const loadKey = 'loading:yt:' + id;
+    if (id && _plLoading.has(loadKey)) return;
+    const stored = id ? _playlistStore.load().find(p => p.key === _playlistStore.keyForSource(id)) : null;
+    let live = card;
+    const setBusy = (busy) => {
+      const b = live.querySelector('.pl-link-load');
+      if (b) b.disabled = busy;
+    };
+    const msg0 = live.querySelector('.pl-msg');
+    msg0.classList.remove('pl-msg-err');
+    msg0.textContent = _PL_YT_READING;
+    if (id) { _plLoading.set(loadKey, stored ? stored.name : 'YouTube playlist'); _plRefreshPicker(); }
+    setBusy(true);
+    let status = 0, body = null;
+    try { [status, body] = await _api('POST', '/api/playlist/youtube', { url: link }); }
+    catch (_) { status = 0; body = null; }
+    if (id) { _plLoading.delete(loadKey); _plRefreshPicker(); }
+    // The card may have been rebuilt while the read ran (an upload landed).
+    live = document.querySelector('#playlist-list .pl-intake') || card;
+    setBusy(false);
+    if (status !== 200 || !body || !Array.isArray(body.playlists) || !body.playlists.length) {
+      const d = body && body.detail;
+      const msg = live.querySelector('.pl-msg');
+      if (d && d.category === 'no_key') { msg.textContent = ''; _plApplyLinkGuide(live, _plNoKeyText()); return; }
+      msg.classList.add('pl-msg-err');
+      const adminText = _config.authMode === 'admin' && d && _PL_YT_ADMIN_MESSAGES[d.category];
+      if (adminText) msg.textContent = adminText;
+      else if (d && d.message) msg.textContent = d.message;
+      else if (status === 0) msg.textContent = 'Couldn’t reach the jukebox. Check the connection and try again.';
+      else msg.textContent = 'YouTube could not be reached, try again in a minute.';
+      // A paste from the field keeps focus there (the phone keyboard stays up
+      // and the message is announced through aria-describedby); a link handed
+      // over from the search box moves focus to the message, as uploads do.
+      const retry = fromField && live.querySelector('.pl-link-input');
+      if (retry && !retry.closest('[hidden]')) { retry.focus(); retry.select(); }
+      else { msg.tabIndex = -1; msg.focus(); }
+      return;
+    }
+    live.querySelector('.pl-msg').textContent = '';
+    const field = live.querySelector('.pl-link-input');
+    if (field && field.value.trim() === link.trim()) field.value = '';
+    _plLoadParsed(body.playlists[0]);
+  }
+
+  // The host stored or cleared the key since the card was built: show or hide
+  // the paste field and, unless a paste message is showing, swap the lead.
+  function _plApplyLinkFlag() {
+    const card = document.querySelector('#playlist-list .pl-intake');
+    if (!card) return;
+    const form = card.querySelector('.pl-link');
+    if (form) form.hidden = !_config.youtubeLinks;
+    const lead = card.querySelector('.pl-lead');
+    if (lead && !lead.classList.contains('pl-lead-link')) lead.textContent = _config.youtubeLinks ? _PL_LEAD_BOTH : _PL_LEAD;
   }
 
   async function _plImportFile(file, card) {
@@ -4544,13 +4683,18 @@
   }
 
   function _plLoadParsed(p) {
-    const entries = (p.entries || []).map(e => ({
+    // The server marks a full-album upload or a removed video unavailable; the
+    // mark is stored so every later match request carries it.
+    const entries = (p.entries || []).map(e => Object.assign({
       title: e.title, artist: e.artist, artists: e.artists || [],
       primary_artist: e.primary_artist, album: e.album, duration_ms: e.duration_ms,
-    }));
-    const replacing = _playlistStore.load().some(x => x.key === _playlistStore.keyFor(p.name));
-    const { key, evicted } = _playlistStore.save(p.name, entries, p.truncated);
-    if (replacing) _config.toast(`Replaced the earlier “${p.name}”`);
+    }, e.unavailable ? { unavailable: true } : {}));
+    const youtubeId = p.source === 'youtube' ? p.source_id : null;
+    const storeKey = _playlistStore.keyForSource(youtubeId) || _playlistStore.keyFor(p.name);
+    const replacing = _playlistStore.load().some(x => x.key === storeKey);
+    const { key, evicted } = _playlistStore.save(p.name, entries, p.truncated, youtubeId);
+    if (replacing && youtubeId) _config.toast(`Updated “${p.name}”`);
+    else if (replacing) _config.toast(`Replaced the earlier “${p.name}”`);
     else if (evicted.length) _config.toast(_plEvictedMsg(evicted));
     else if (_plUndoKey === key) _config.toast(`Loaded “${p.name}”`);   // supersedes the pending Undo
     _plUndoKey = null;
@@ -4634,10 +4778,16 @@
     row.setAttribute('aria-disabled', 'true');
     const dur = r.duration_ms ? _formatDuration(r.duration_ms) : '';
     const title = r.entry_title || r.title || 'Untitled';
+    // A video taken down or made private on YouTube says so; it has nothing
+    // to do with the library.
+    const removed = !(r.entry_artist || r.artist) && /^(deleted|private) video$/i.test(title);
     const artist = r.entry_artist || r.artist || 'Unknown artist';
+    const sub = removed
+      ? (/^private/i.test(title) ? 'Made private on YouTube' : 'Removed from YouTube')
+      : `${_esc(artist)}${r.album ? ' — ' + _esc(r.album) : ''}${dur ? ' · ' + dur : ''}`;
     row.innerHTML = `<div class="list-info"><div class="list-title">${_esc(title)}</div>`
-      + `<div class="list-sub">${_esc(artist)}${r.album ? ' — ' + _esc(r.album) : ''}${dur ? ' · ' + dur : ''}</div></div>`
-      + '<span class="pl-na">Not in library</span>';
+      + `<div class="list-sub">${sub}</div></div>`
+      + `<span class="pl-na">${removed ? 'Unavailable' : 'Not in library'}</span>`;
     return row;
   }
 
@@ -4703,14 +4853,18 @@
     _playlistRedecorateBulk();
   }
 
-  // The link message replaces the card's lead sentence and opens the export
-  // routes; the card itself stays as it is.
-  function _plApplyLinkGuide(card) {
+  // The link message replaces the card's lead sentence; the Spotify message
+  // also opens the export routes. The card itself stays as it is.
+  function _plApplyLinkGuide(card, message) {
     const lead = card.querySelector('.pl-lead');
-    lead.textContent = _PL_GUIDE;
+    lead.textContent = message || _PL_GUIDE;
     lead.classList.add('pl-lead-link');
+    const msg = card.querySelector('.pl-msg');
+    if (msg) { msg.textContent = ''; msg.classList.remove('pl-msg-err'); }
+    const field = card.querySelector('.pl-link-input');
+    if (field && !message) field.value = '';
     const how = card.querySelector('.pl-how');
-    if (how) how.open = true;
+    if (how && !message) how.open = true;
     card.hidden = false;
     const addBtn = document.querySelector('#playlist-list .pl-add');
     if (addBtn) addBtn.setAttribute('aria-expanded', 'true');
@@ -4720,13 +4874,22 @@
   // back, the card reads normally again, and collapses if playlists are loaded
   // (the paste opened it; the guest did not). Open/collapsed state the guest
   // set by hand is untouched because the lead class marks only the paste.
-  function _plClearLinkGuide(card) {
+  // Put a paste-marked lead back to the normal sentence, clear a stale error
+  // and close the export steps the paste opened. Returns whether it did.
+  function _plRestoreLead(card) {
     const lead = card.querySelector('.pl-lead');
-    if (!lead || !lead.classList.contains('pl-lead-link')) return;
-    lead.textContent = _PL_LEAD;
+    if (!lead || !lead.classList.contains('pl-lead-link')) return false;
+    lead.textContent = _config.youtubeLinks ? _PL_LEAD_BOTH : _PL_LEAD;
     lead.classList.remove('pl-lead-link');
+    const msg = card.querySelector('.pl-msg');
+    if (msg && msg.classList.contains('pl-msg-err')) { msg.textContent = ''; msg.classList.remove('pl-msg-err'); }
     const how = card.querySelector('.pl-how');
     if (how) how.open = false;
+    return true;
+  }
+
+  function _plClearLinkGuide(card) {
+    if (!_plRestoreLead(card)) return;
     if (_playlistStore.load().length) {
       card.hidden = true;
       const addBtn = document.querySelector('#playlist-list .pl-add');
@@ -4735,14 +4898,21 @@
   }
 
   // The search box lives inside the Search view, so a paste can never happen
-  // while the Playlist view is showing: one path. The guide request is
-  // consumed by renderPlaylistTab on a first visit, or by the activateView
-  // branch on a later one (the card already exists, so it is updated in place).
-  function _playlistRouteLink(input) {
+  // while the Playlist view is showing: one path. The request (the Spotify
+  // guide, or a YouTube link to read) is consumed by renderPlaylistTab on a
+  // first visit, or by the activateView branch on a later one (the card
+  // already exists, so it is updated in place).
+  function _playlistRouteLink(input, youtubeLink) {
     input.value = '';
     input.dispatchEvent(new Event('input', { bubbles: true }));
-    _plShowGuide = true;
+    if (youtubeLink) _plPendingLink = youtubeLink;
+    else _plShowGuide = true;
     _showPane('playlist-view');
+  }
+
+  function _plYouTubeLinkIn(text) {
+    const m = _PL_YT_IN_TEXT.exec(text || '');
+    return m ? m[1] : null;
   }
 
   // Hidden for this viewer (the host's Playlist tab switch, guests only): the
@@ -4803,6 +4973,11 @@
       syncSearchClear();
       clearTimeout(searchTimer);
       const q = e.target.value.trim();
+      const ytLink = q ? _plYouTubeLinkIn(q) : null;
+      // A playlist link routes however it arrived; any other YouTube link only
+      // when pasted, so typing "youtube.com/…" by hand does not jump mid-word.
+      const ytRoutes = ytLink && (_plYouTubeId(ytLink) || e.inputType === 'insertFromPaste');
+      if (ytRoutes && _plTabReachable()) { _playlistRouteLink(input, ytLink); return; }
       if (q && _PL_URL_IN_TEXT.test(q) && _plTabReachable()) { _playlistRouteLink(input); return; }
       if (!q) {
         // Input clear rebuilds the container outside renderSearchResults —
@@ -5727,7 +5902,8 @@
       if (!_plRendered) renderPlaylistTab();
       else {
         const card = document.querySelector('#playlist-list .pl-intake');
-        if (card && _plShowGuide) { _plApplyLinkGuide(card); card.scrollIntoView({ block: 'nearest' }); }
+        if (card && _plPendingLink) { card.hidden = false; _plConsumeLink(card); card.scrollIntoView({ block: 'nearest' }); }
+        else if (card && _plShowGuide) { _plApplyLinkGuide(card); card.scrollIntoView({ block: 'nearest' }); }
         else if (card) _plClearLinkGuide(card);
         _plShowGuide = false;
       }
@@ -5822,7 +5998,7 @@
       // mountAppearance after the /api/appearance fetch; no-ops the hiding for
       // the admin page (admin keeps every facet). Drives both the tab bar and
       // the all-songs 'rated' sort option (read at render time).
-      setGuestVisibility: (ratingsVisible, tagsVisible, facets, guestRadioControl, guestBulkAdd) => {
+      setGuestVisibility: (ratingsVisible, tagsVisible, facets, guestRadioControl, guestBulkAdd, youtubeLinks) => {
         if (!_config) return;
         _config.ratingsVisible = !!ratingsVisible;
         _config.tagsVisible = !!tagsVisible;
@@ -5839,6 +6015,12 @@
         if (typeof guestBulkAdd === 'boolean') {
           _config.guestBulkAdd = guestBulkAdd;
           _playlistRedecorateBulk();
+        }
+        // Whether the host stored a YouTube key: the Playlist tab's paste field
+        // and the no-key note follow it. Reload-only, like the facet flags.
+        if (typeof youtubeLinks === 'boolean') {
+          _config.youtubeLinks = youtubeLinks;
+          _plApplyLinkFlag();
         }
         _applyTabVisibility();
       },

@@ -211,6 +211,10 @@ class SubsonicConnectRequest(BaseModel):
     name: str = Field(default="", max_length=128)
 
 
+class YouTubeKeyRequest(BaseModel):
+    key: str = Field(min_length=1, max_length=512)
+
+
 class EmbyConnectRequest(BaseModel):
     # Emby connect (U4/R5): username/password sign-in exchanged for a token; the
     # password is discarded (never persisted), mirroring JellyfinConnectRequest.
@@ -2129,6 +2133,49 @@ async def get_playback_volume():
 async def playback_volume(body: VolumeRequest):
     return await playback_control.playback_volume(body.level)
 
+_YOUTUBE_KEY_MESSAGES = {
+    "key_refused": (
+        "Google refused this key. Check that it was copied whole, that the "
+        "YouTube Data API v3 is enabled for its project, and that the key's API "
+        "restrictions allow it."
+    ),
+    "key_restricted": (
+        "This key's application restriction blocks this server. Set the key's "
+        "application restriction to None (keep the API restriction to the "
+        "YouTube Data API v3)."
+    ),
+    "quota": "YouTube's daily limit for this key is used up, try tomorrow.",
+    "unreachable": "YouTube could not be reached, try again in a minute.",
+}
+
+
+@router.post("/youtube-key")
+async def save_youtube_key(body: YouTubeKeyRequest):
+    """Validate the key with one Data API call, then seal and store it. A key
+    that fails is not stored and any stored key stays. The key is never
+    returned by this or any other route."""
+    from app.youtube import client as youtube_client
+    key = body.key.strip()
+    # A Google API key is printable ASCII with no spaces; anything else (a
+    # zero-width space or smart quote from a copy-paste) can never work.
+    if not key or not (key.isascii() and key.isprintable()) or " " in key:
+        raise HTTPException(status_code=400, detail={
+            "category": "key_refused", "message": _YOUTUBE_KEY_MESSAGES["key_refused"]})
+    category = await youtube_client.validate_key(key)
+    if category:
+        category = category if category in _YOUTUBE_KEY_MESSAGES else "unreachable"
+        raise HTTPException(status_code=400, detail={
+            "category": category, "message": _YOUTUBE_KEY_MESSAGES[category]})
+    await database.set_youtube_api_key(key)
+    return {"ok": True}
+
+
+@router.delete("/youtube-key")
+async def clear_youtube_key():
+    await database.set_youtube_api_key(None)
+    return {"ok": True}
+
+
 @router.get("/settings")
 async def get_settings():
     # Glow-up plan U1: rail/scheme pass through the same resolvers the
@@ -2201,6 +2248,9 @@ async def get_settings():
         # (default off). Hydrates the Setup checkbox.
         "guest_radio_control": await database.get_guest_radio_control(),
         "guest_bulk_add": await database.get_guest_bulk_add(),
+        # Whether a YouTube Data API key is stored. The key itself has its own
+        # save route and is never served, so the batched form cannot hold it.
+        "youtube_key_set": await database.youtube_key_set(),
         **{f"facet_{k}": v for k, v in (await database.get_browse_facets()).items()},
         # Closing Time mode (2026-06-24): off by default. Trigger song (title +
         # artist) and the send-off message are admin-editable; defaults are

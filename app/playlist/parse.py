@@ -69,6 +69,9 @@ class PlaylistEntry:
     artists: list[str] = field(default_factory=list)
     primary_artist: str | None = None
     isrc: str | None = None
+    # Known not to be a track before matching (a full-album upload, a removed
+    # video); the matcher shows it unavailable without probing the catalog.
+    unavailable: bool = False
 
     def to_dict(self) -> dict:
         return {
@@ -79,6 +82,7 @@ class PlaylistEntry:
             "artists": list(self.artists),
             "primary_artist": self.primary_artist,
             "isrc": self.isrc,
+            "unavailable": self.unavailable,
         }
 
 
@@ -87,13 +91,21 @@ class ParsedPlaylist:
     name: str
     entries: list[PlaylistEntry]
     truncated: bool = False
+    # Set for a playlist read from a service rather than an uploaded file;
+    # the device store keys such a playlist by its identifier, not its name.
+    source: str | None = None
+    source_id: str | None = None
 
     def to_dict(self) -> dict:
-        return {
+        out = {
             "name": self.name,
             "entries": [e.to_dict() for e in self.entries],
             "truncated": self.truncated,
         }
+        if self.source:
+            out["source"] = self.source
+            out["source_id"] = self.source_id
+        return out
 
 
 # --- shared helpers ---------------------------------------------------------

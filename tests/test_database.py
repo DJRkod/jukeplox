@@ -1821,3 +1821,31 @@ async def test_plex_status_migration_marks_pre_existing_servers_baseline_pending
     # Idempotent: a second migration pass never re-marks a recorded server.
     await database._migrate_columns()
     assert not await database.plex_seen_baseline_pending("old")
+
+
+# ── YouTube Data API key (sealed setting) ───────────────────────────────────────
+
+async def test_youtube_key_round_trips_and_is_sealed_at_rest(db):
+    from app.sources import secrets
+    assert await database.get_youtube_api_key() is None
+    assert await database.youtube_key_set() is False
+    await database.set_youtube_api_key("AIzaFAKE-youtube-key-123")
+    assert await database.get_youtube_api_key() == "AIzaFAKE-youtube-key-123"
+    assert await database.youtube_key_set() is True
+    stored = await database.get_setting("youtube_api_key")
+    assert secrets.is_sealed(stored) and "AIzaFAKE-youtube-key-123" not in stored
+
+
+async def test_clearing_the_youtube_key(db):
+    await database.set_youtube_api_key("AIzaFAKE-youtube-key-123")
+    await database.set_youtube_api_key(None)
+    assert await database.get_youtube_api_key() is None
+    assert await database.youtube_key_set() is False
+
+
+async def test_an_unopenable_youtube_key_reads_as_no_key(db):
+    from unittest.mock import patch
+    await database.set_youtube_api_key("AIzaFAKE-youtube-key-123")
+    with patch("app.sources.secrets.open_secret", return_value=""):
+        assert await database.get_youtube_api_key() is None
+        assert await database.youtube_key_set() is False

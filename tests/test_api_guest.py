@@ -4165,6 +4165,7 @@ def test_appearance_fresh_install_defaults(client, mock_deps):
                            "ratings_visible_to_guests": False, "tags_visible_to_guests": False,
                            "guest_radio_control": False,
                            "guest_bulk_add": False,
+                           "youtube_links": False,
                            # radio defaults OFF (opt-in, 2026-08-12 11fd1e7):
                            # hidden from guests until an admin enables it.
                            "browse_facets": {"genre": True, "years": True, "mostplayed": True,
@@ -4188,6 +4189,7 @@ def test_appearance_density_maps_to_waveform(client, mock_deps):
                     "ratings_visible_to_guests": False, "tags_visible_to_guests": False,
                     "guest_radio_control": False,
                     "guest_bulk_add": False,
+                    "youtube_links": False,
                     "browse_facets": {"genre": True, "years": True, "mostplayed": True,
                                       "recentlyadded": True, "highestrated": True,
                                       "playlist": True, "radio": False},
@@ -4208,6 +4210,7 @@ def test_appearance_garbage_values_fall_back(client, mock_deps):
                     "ratings_visible_to_guests": False, "tags_visible_to_guests": False,
                     "guest_radio_control": False,
                     "guest_bulk_add": False,
+                    "youtube_links": False,
                     "browse_facets": {"genre": True, "years": True, "mostplayed": True,
                                       "recentlyadded": True, "highestrated": True,
                                       "playlist": True, "radio": False},
@@ -5833,3 +5836,18 @@ def test_browse_artist_songs_vanished_prefix_popular_lookup_returns_404(mock_dep
         c = TestClient(app, raise_server_exceptions=True)
         resp = c.get("/api/browse/artists/machine-gone:42/songs")
     assert resp.status_code == 404
+
+
+@pytest.mark.parametrize("is_set", [True, False])
+def test_appearance_reports_whether_youtube_links_work(mock_deps, is_set):
+    """The shared module learns from /api/appearance whether a YouTube key is
+    stored; the key itself never rides this public payload."""
+    with patch("app.database.get_setting", AsyncMock(return_value=None)), \
+         patch("app.database.youtube_key_set", AsyncMock(return_value=is_set)):
+        from app.main import app
+        c = TestClient(app, raise_server_exceptions=True)
+        resp = c.get("/api/appearance")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["youtube_links"] is is_set
+    assert "youtube_api_key" not in body
