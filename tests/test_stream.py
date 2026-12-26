@@ -189,6 +189,30 @@ async def test_transcode_failure_logs_key_and_exception_class_never_the_token(mo
     assert "k1" in text and "RuntimeError" in text
 
 
+async def test_httpx_request_log_never_carries_the_upstream_token(caplog):
+    """httpx logs every request at INFO as ``HTTP Request: GET <full URL>``,
+    and the app logs at INFO. The stream proxy's upstream URLs carry
+    X-Plex-Token in the query string (the Subsonic source sends its apiKey or
+    token and salt the same way), so an INFO-level httpx logger writes the
+    token into the container log: rig soak logs from builds before PR #107
+    held it on every proxied part fetch. app/main.py raises the httpx and
+    httpcore loggers to WARNING at startup; this checks that the running app
+    keeps them there, whichever feature modules it imports."""
+    import app.main  # noqa: F401  (the app's real startup imports)
+
+    caplog.set_level(logging.INFO)
+    transport = httpx.MockTransport(lambda request: httpx.Response(206, content=b"x"))
+    async with httpx.AsyncClient(transport=transport) as client:
+        await client.get(
+            "http://192.0.2.10:32400/library/parts/1/2/file.flac",
+            params={"X-Plex-Token": "SECRET-TOKEN-456"},
+        )
+    assert "SECRET-TOKEN-456" not in caplog.text, (
+        "httpx logged a request URL with its token; keep the httpx and "
+        "httpcore loggers at WARNING in app/main.py"
+    )
+
+
 async def test_get_or_transcode_caches_one_transcode_per_key(tmp_path, monkeypatch):
     """A burst of Cast probe/Range requests for the same track must transcode
     exactly once and reuse the cached file — the 2026-06-17 fix for the Cast
