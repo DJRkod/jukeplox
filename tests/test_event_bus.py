@@ -126,6 +126,25 @@ async def test_guest_queue_truncated_to_n():
     assert len(sent["queue"]) == 2
 
 
+async def test_guest_queue_carries_total_from_before_truncation():
+    """With guest_n 5 and 12 queued, the guest payload holds five rows and a
+    queue_total of 12; the admin payload carries the same total."""
+    mgr = ConnectionManager()
+    mgr.guest_n = 5
+    mgr.guest_m = None
+    guest, admin = make_ws(), make_ws()
+    mgr.connect(guest, "guest")
+    mgr.connect(admin, "admin")
+    event = QueueChangedEvent(queue=[_qi(f"t{i}") for i in range(12)], history=[])
+    await mgr.broadcast_to_all(event)
+    sent = guest.send_json.call_args[0][0]
+    assert len(sent["queue"]) == 5
+    assert sent["queue_total"] == 12
+    assert admin.send_json.call_args[0][0]["queue_total"] == 12
+    # Truncating an already-truncated copy keeps the original total.
+    assert event.truncated(5, None).truncated(2, None).queue_total == 12
+
+
 async def test_guest_history_truncated_to_m():
     mgr = ConnectionManager()
     mgr.guest_n = None

@@ -50,18 +50,12 @@
  * only when nothing is playing AND the queue is empty AND the page wired
  * onFindMusic (guest → Search). A <button> for keyboard/screen-reader access.
  * Hidden on desktop (>=960px), where the Now pane is docked beside a visible
- * Search pane, so the nudge would be redundant. The explicit [hidden] rule is
- * required: .np-nudge's own display:block would otherwise out-rank the UA
- * [hidden] rule (equal specificity, author wins) and the toggle would no-op. */
-.np-nudge {
-  display: block; margin: .55rem auto 0; padding: .5rem 1.1rem;
-  border: 1px solid var(--border); border-radius: 999px; cursor: pointer;
-  background: var(--surface2); color: var(--accent-ui, var(--accent));
-  font-size: .82rem; font-weight: 600; line-height: 1;
-  transition: background .14s ease, color .14s ease;
-}
-.np-nudge:hover, .np-nudge:focus-visible { background: var(--accent-ui, var(--accent)); color: var(--on-accent, #fff); outline: none; }
-.np-nudge:focus-visible { box-shadow: 0 0 0 2px var(--bg), 0 0 0 4px var(--accent-ui, var(--accent)); }
+ * Search pane, so the nudge would be redundant. Its look is the shared .jp-pill
+ * (static/browse/rail.css, loaded before this sheet); this rule only centres it
+ * on its own line. The explicit [hidden] rule is required: .np-nudge's own
+ * display:block would otherwise out-rank the UA [hidden] rule (equal
+ * specificity, author wins) and the toggle would no-op. */
+.np-nudge { display: block; margin: .55rem auto 0; }
 .np-nudge[hidden] { display: none; }
 @media (min-width: 960px) { .np-nudge { display: none; } }
 

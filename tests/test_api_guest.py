@@ -895,6 +895,23 @@ async def test_get_queue_respects_n_limit(client, mock_deps):
         manager.guest_n = None
 
 
+async def test_get_queue_reports_the_full_upcoming_length(client, mock_deps):
+    """A guest sees only the first guest_n rows, but queue_total names the
+    whole upcoming length, so the page can tell a row beyond its window from
+    a row that has played and keep its ownership of the former."""
+    qe, _ = mock_deps
+    for i in range(12):
+        await qe.append(make_track(f"t{i}"), bypass_lock=True)
+    from app.events.bus import manager
+    manager.guest_n = 5
+    try:
+        data = client.get("/api/queue").json()
+    finally:
+        manager.guest_n = None
+    assert len(data["queue"]) == 5
+    assert data["queue_total"] == 12
+
+
 async def test_get_queue_exposes_added_at_for_receipt_matching(client, mock_deps):
     """U1: each upcoming queue item carries added_at (the per-entry half of the
     append receipt) so the guest UI can match its stored receipts and show a ✕

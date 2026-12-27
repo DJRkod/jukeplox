@@ -573,7 +573,7 @@ def test_guest_wires_find_music_to_search_tab():
 def test_playback_renders_nudge_button_bound_to_callback():
     pb = PLAYBACK_JS.read_text(encoding="utf-8")
     # The nudge is a <button> (accessible affordance), not a div/span/a.
-    assert re.search(r'<button[^>]*class="np-nudge"', pb), (
+    assert re.search(r'<button[^>]*class="np-nudge[ "]', pb), (
         "static/playback/index.js must render the idle nudge as a <button "
         'class="np-nudge"> (keyboard/screen-reader accessible), not a div/span/a.'
     )
@@ -4730,6 +4730,13 @@ def _playlist_section(browse: str) -> str:
     return browse[start:end]
 
 
+def _spotify_item_pattern(sec: str):
+    """The Spotify album-and-track pattern, run in Python (no lookbehind)."""
+    m = re.search(r"const _PL_SPOTIFY_ITEM_IN_TEXT = /(.*)/i;", sec)
+    assert m, "Spotify album and track links need a single regex literal of their own"
+    return re.compile(m.group(1), re.I)
+
+
 def test_playlist_tab_is_a_browse_tab_between_highest_rated_and_radio():
     """The Playlist tab is a top-level browse view, not a Search filter: it sits
     between Highest Rated and Radio on both pages with its own mount point, and
@@ -4782,17 +4789,36 @@ def test_playlist_row_controls_stop_propagation():
             f"{fn} adds a control inside a tappable region; its click must stop propagation")
 
 
-def test_playlist_unavailable_row_is_inert_and_announced():
-    sec = _playlist_section(BROWSE_JS.read_text(encoding="utf-8"))
+def test_playlist_unavailable_row_searches_the_library_or_stays_inert():
+    """A "Not in library" row is a button that searches the library for its
+    title and artist (the matcher can miss); a video removed from YouTube has
+    nothing to search for and stays inert. Neither carries a track id or goes
+    through the shared track row, which wires queueing."""
+    browse = BROWSE_JS.read_text(encoding="utf-8")
+    sec = _playlist_section(browse)
     m = re.search(r"function _playlistUnavailableRow\([^)]*\)\s*\{(.*?)\n  \}\n", sec, re.S)
     assert m, "unavailable rows need their own builder"
     body = m.group(1)
     assert "dataset.trackId" not in body and "data-track-id" not in body, (
         "an unavailable row carries no track id, so the queued-ember and rating decorators skip it")
-    assert "addEventListener('click'" not in body, "an unavailable row has no click handler"
-    assert "aria-disabled" in body and "pl-na" in body, (
-        "assistive tech must learn the row will not queue: aria-disabled plus a hidden label")
     assert "makeTrackRow(" not in body, "the unavailable builder must not go through makeTrackRow (it wires queueing)"
+    assert "aria-disabled" in body and "pl-na" in body, (
+        "a removed video stays inert and says so: aria-disabled plus the label where the kebab sits")
+    assert "document.createElement(removed ? 'div' : 'button')" in body, (
+        "a Not-in-library row is a real button; a removed video is not")
+    assert "Search the library for ${title}" in body and " by ${who}" in body, (
+        "the button's accessible name says what a tap does")
+    assert "addEventListener('click'" in body and "_plSearchFor(" in body
+    search = _pl_fn_body(sec, "function _plSearchFor(")
+    assert "_showPane('search-view')" in search and "getElementById('search-input')" in search
+    assert "dispatchEvent(new Event('input', { bubbles: true }))" in search, (
+        "the search runs through the same input path a typed search uses")
+    assert "doSearch(" not in search, "no second search path"
+    rail = RAIL_CSS.read_text(encoding="utf-8")
+    assert ".list-item.track-row.pl-unavailable:not(.pl-miss) { cursor: default; }" in rail, (
+        "only the inert rows drop the shared rows' pointer and hover cue")
+    assert re.search(r":where\(button\.pl-miss\)\s*\{[^}]*min-height: 44px", rail), (
+        "the search row is at least 40px tall and keeps the page's own row look")
 
 
 def test_playlist_render_bumps_generation_before_its_await_and_checks_after():
@@ -4844,18 +4870,27 @@ def test_playlist_url_pattern_accepts_playlist_links_only():
         "https://spotify.link/AbCdEf123",
         "open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M",   # many apps paste it without the scheme
     ]
-    rejected = [
+    # Album and track links are not playlists: the playlist pattern stays
+    # playlist-only and a second pattern routes them to the same export guidance.
+    item = _spotify_item_pattern(sec)
+    album_or_track = [
         "https://open.spotify.com/album/37i9dQZF1DXcBWIGoYBM5M",
         "open.spotify.com/album/37i9dQZF1DXcBWIGoYBM5M",
         "https://open.spotify.com/track/37i9dQZF1DXcBWIGoYBM5M",
+        "spotify:track:4aZq9Lm2Np7Rt5Vx8Ky3Wb",
+    ]
+    ordinary = [
         "https://open.spotify.com/artist/37i9dQZF1DXcBWIGoYBM5M",
         "open.spotify.com/pl",
         "spotify playlist",
     ]
     for s in accepted:
         assert pat.search(s), f"should route to the Playlist tab: {s}"
-    for s in rejected:
-        assert not pat.search(s), f"should run an ordinary search: {s}"
+    for s in album_or_track:
+        assert not pat.search(s), f"not a playlist link: {s}"
+        assert item.search(s), f"should get the export guidance: {s}"
+    for s in ordinary:
+        assert not pat.search(s) and not item.search(s), f"should run an ordinary search: {s}"
 
 
 def test_playlist_link_is_recognised_before_the_search_debounce_and_never_fetched():
@@ -4921,6 +4956,54 @@ def test_playlist_view_renders_from_activate_view_not_search():
             "finishing off-tab shows on return")
     assert "playlist: 'playlist-view'" in browse[browse.index("const _FACET_VIEW"):browse.index("function _ratingVisibleToViewer")], (
         "the host switch hides the tab through the facet map")
+
+
+def test_hiding_the_active_tab_moves_the_guest_to_search_and_clears_playlist_state():
+    """The host can hide a Browse tab while a guest is on it (the Playlist tab, or
+    Radio). The guest must not be left on a pane whose tab is gone: once the tabs
+    are hidden, _applyTabVisibility switches to Search through the page's own tab
+    button, so the guest page's switchTab runs with no per-page code. When the
+    Playlist tab goes, anything waiting to show on it is dropped."""
+    browse = BROWSE_JS.read_text(encoding="utf-8")
+    fn = browse[browse.index("function _applyTabVisibility()"):]
+    fn = fn[:fn.index("\n  }\n")]
+    assert "tab.classList.contains('active')" in fn, "only an active tab that hides moves the guest"
+    assert "_showPane('search-view')" in fn
+    assert fn.index("tab.style.display = show ? '' : 'none';") < fn.index("_showPane('search-view')"), (
+        "the switch happens after the hide, so the guest lands on a visible tab")
+    assert "facet === 'playlist'" in fn and "_plOnTabHidden()" in fn
+    hidden = browse[browse.index("function _plOnTabHidden()"):]
+    hidden = hidden[:hidden.index("\n  }\n")]
+    assert "_plPendingLink = null;" in hidden and "_plShowGuide = false;" in hidden, (
+        "a link or guide request from the search box must not surface if the tab comes back")
+    assert ".pl-msg" in hidden, "the card's status line is cleared"
+    assert "_plClearChooser();" in hidden, "an open multi-playlist chooser closes with the tab"
+    refusal = browse[browse.index("function _plHiddenByServer()"):]
+    refusal = refusal[:refusal.index("\n  }\n")]
+    assert "_config.refreshFacets" in refusal, (
+        "a playlist_hidden refusal re-reads the appearance so a page that slept through the "
+        "live event still hides the tab; admin passes no callback and nothing happens")
+
+
+def test_live_facet_event_updates_the_cached_facets_before_reapplying():
+    """The guest_facets_changed event must go through the appearance engine, which
+    caches browse_facets and hands that cache to setGuestVisibility on every
+    appearance repaint. Updating only the browse module would let the host's next
+    unrelated appearance save bring a hidden tab back."""
+    shared = SHARED_JS.read_text(encoding="utf-8")
+    on = shared[shared.index("onFacetsChanged: (facets) => {"):]
+    on = on[:on.index("\n    },\n")]
+    assert "defaults.browse_facets = facets;" in on
+    assert on.index("defaults.browse_facets = facets;") < on.index("_apply();"), (
+        "the cache is updated before the re-apply that reads it")
+    guest = GUEST_APP.read_text(encoding="utf-8")
+    ws = guest[guest.index("function connectWS()"):guest.index("\nconnectWS();\n")]
+    assert "msg.type === 'guest_facets_changed'" in ws
+    assert "appearanceHandle.onFacetsChanged(msg.browse_facets)" in ws
+    mount = guest[guest.index("browseHandle = mountBrowser('#browse-container', {"):
+                  guest.index("appearanceHandle = mountAppearance(")]
+    assert "refreshFacets:" in mount and "appearanceHandle.onReconnect()" in mount, (
+        "the refusal path refetches /api/appearance through the same engine")
 
 
 def test_playlist_link_paste_jumps_through_the_tab_strip_and_reveals_the_tab():
@@ -5052,14 +5135,21 @@ def test_playlist_link_inside_pasted_text_is_recognised_without_lookbehind():
         "try https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M.",
         "(https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M?si=abc)",
         "https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M",
+        '"https://open.spotify.com/playlist/4aZq9Lm2Np7Rt5Vx8Ky3Wb"',
+        "Link:https://open.spotify.com/playlist/4aZq9Lm2Np7Rt5Vx8Ky3Wb",
     ):
         assert pat.search(text), f"should jump: {text}"
+    # An album or track link inside pasted text gets the export guidance
+    # through its own pattern; plain words still search.
+    item = _spotify_item_pattern(sec)
     for text in (
         "listen https://open.spotify.com/album/37i9dQZF1DXcBWIGoYBM5M",
         "https://open.spotify.com/track/37i9dQZF1DXcBWIGoYBM5M now",
-        "spotify playlist",
+        "Song:\u201chttps://open.spotify.com/track/4aZq9Lm2Np7Rt5Vx8Ky3Wb\u201d",
     ):
-        assert not pat.search(text), f"should search: {text}"
+        assert not pat.search(text), f"not a playlist link: {text}"
+        assert item.search(text), f"should get the export guidance: {text}"
+    assert not pat.search("spotify playlist") and not item.search("spotify playlist")
 
 
 def test_playlist_bulk_button_reads_available_over_rows():
@@ -5077,6 +5167,323 @@ def test_playlist_bulk_button_reads_available_over_rows():
     assert "!_queuedIds.has(id) && id !== _nowPlayingId" in body
 
 
+def _js_fn_body(src: str, name: str, indent: str = "  ") -> str:
+    """The body of a named function, up to its closing brace at `indent`."""
+    m = re.search(rf"function {name}\([^)]*\)\s*\{{(.*?)\n{indent}\}}\n", src, re.S)
+    assert m, f"{name} must exist"
+    return m.group(1)
+
+
+def test_playlist_add_all_asks_before_a_large_batch_and_never_reaches_most_played():
+    """More than 25 tracks asks first, through a second in-app sheet whose only
+    item adds the batch. Confirm re-reads the live button and the pending count,
+    and re-checks bulk add, the lock and the tab, so a queue push while the sheet
+    is open adds the recomputed count. Hiding the tab or turning bulk add off
+    closes the sheet."""
+    sec = _playlist_section(BROWSE_JS.read_text(encoding="utf-8"))
+    assert "const _PL_CONFIRM_OVER = 25;" in sec
+    bulk = _js_fn_body(sec, "_playlistRedecorateBulk")
+    assert "pending.length > _PL_CONFIRM_OVER" in bulk and "_openSheet([{" in bulk, (
+        "a batch over the threshold opens the in-app sheet before anything is added")
+    assert "tracks to the queue`" in bulk and "action: _plConfirmAddAll" in bulk
+    assert "_removeFromMostPlayed" not in bulk
+    confirm = _js_fn_body(sec, "_plConfirmAddAll")
+    assert "_removeFromMostPlayed" not in confirm and "most-played" not in confirm
+    assert "_playlistRedecorateBulk();" in confirm and ".pl-addall" in confirm, (
+        "Confirm re-reads the live button after recomputing pending")
+    for check in ("_plBulkAllowed()", "_config.isLocked", "_plTabReachable()", "'Already queued'"):
+        assert check in confirm, f"Confirm must re-check {check}"
+    assert "_playlistAddAll(btn, _plPendingIds, true)" in confirm, (
+        "whatever count is left is added without a second prompt")
+    browse = BROWSE_JS.read_text(encoding="utf-8")
+    hidden = _js_fn_body(browse, "_plOnTabHidden")
+    assert "_plCloseConfirm();" in hidden, "hiding the Playlist tab closes the confirm sheet"
+    assert re.search(r"if \(!_plBulkAllowed\(\)\) \{ _plCloseConfirm\(\);", bulk), (
+        "turning bulk add off closes the confirm sheet")
+    close = _js_fn_body(sec, "_plCloseConfirm")
+    assert "_overflowTrigger" in close and "pl-addall" in close and "hideOverflowMenu()" in close, (
+        "only a sheet the Add button opened is closed")
+
+
+def test_playlist_add_all_mints_a_token_when_the_page_has_no_reserver():
+    """The host's batches carry an owner token too, so the queue can group them.
+    The browse module mints it with getRandomValues: plain-http LAN installs have
+    no crypto.randomUUID."""
+    browse = BROWSE_JS.read_text(encoding="utf-8")
+    sec = _playlist_section(browse)
+    body = _js_fn_body(sec, "_playlistAddAll")
+    assert "const token = _config.reserveOwnerToken ? _config.reserveOwnerToken() : _plMintToken();" in body
+    mint = _js_fn_body(sec, "_plMintToken")
+    assert "crypto.getRandomValues(" in mint
+    assert "randomUUID" not in browse
+
+
+def test_playlist_add_all_toast_says_why_and_offers_an_undo_of_exactly_the_batch():
+    sec = _playlist_section(BROWSE_JS.read_text(encoding="utf-8"))
+    body = _js_fn_body(sec, "_playlistAddAll")
+    assert "_config.toast(" not in body, "every Add toast goes through _plToast"
+    for field, words in (("skipped_full", "the queue is full"), ("skipped_queued", "already queued"),
+                         ("skipped_missing", "no longer in the library"),
+                         ("tracks_filtered", "unavailable on this output")):
+        assert f"data.{field}" in body and words in body, f"the toast names {field}"
+    assert "{ undo: () => _plUndoBatch(entries) }" in body, "the Add toast offers Undo for its own entries"
+    assert "detail === 'playlist_hidden'" in body and "_plHiddenByServer()" in body
+    undo = _js_fn_body(sec, "_plUndoBatch")
+    assert "'/api/queue/undo', { entries }" in undo, "Undo redeems the batch's entries, never the token"
+    assert "'Already gone'" in undo and "had already left the queue" in undo, (
+        "the Undo result is worded from the server's removed count")
+
+
+def test_playlist_add_all_reads_adding_and_keeps_keyboard_focus():
+    sec = _playlist_section(BROWSE_JS.read_text(encoding="utf-8"))
+    body = _js_fn_body(sec, "_playlistAddAll")
+    busy, first_await = body.index("_plAddAllBusy = true;"), body.index("await _api('POST', endpoint")
+    redraw = body.index("_playlistRedecorateBulk();")
+    assert busy < redraw < first_await, "the button reads Adding… while the request runs"
+    focus = _js_fn_body(sec, "_plFocusBulk")
+    assert "tabIndex = -1" in focus and "_plSummaryEl.focus()" in focus and "btn.focus()" in focus, (
+        "focus stays on the button, or moves to the summary line once the button is disabled")
+    bulk = _js_fn_body(sec, "_playlistRedecorateBulk")
+    assert "_plSummaryEl.contains(document.activeElement)" in bulk and "_plFocusBulk(btn)" in bulk, (
+        "a rebuild of the button keeps keyboard focus where it was")
+
+
+def test_playlist_bulk_slot_says_why_the_count_differs():
+    sec = _playlist_section(BROWSE_JS.read_text(encoding="utf-8"))
+    bulk = _js_fn_body(sec, "_playlistRedecorateBulk")
+    for words in ("already queued", "repeated in the playlist", "playing now", "unavailable on this output"):
+        assert words in bulk, f"the reason line names '{words}'"
+    assert "note.className = 'pl-why pl-cut'" in bulk and "slot.appendChild(note)" in bulk, (
+        "the reason sits in the bulk slot, beside the button")
+
+
+def test_queue_remove_renderer_takes_a_group_label_and_the_queue_total():
+    pb = PLAYBACK_JS.read_text(encoding="utf-8")
+    fn = _js_fn_body(pb, "_renderRemovePlan")
+    assert "planFn(items, { queueTotal })" in fn
+    assert "bar.setAttribute('aria-label', label || 'Remove the whole album')" in fn, (
+        "a group names itself; an album group keeps the album wording")
+    assert "function applyQueue(queue, history, queueTotal)" in pb
+    assert "_renderRemovePlan(queueRoot, items, q.removePlan, queueTotal)" in pb
+    guest = GUEST_APP.read_text(encoding="utf-8")
+    assert "playbackHandle.applyQueue(queue.queue, queue.history, queue.queue_total)" in guest
+    assert "playbackHandle.applyQueue(msg.queue, msg.history, msg.queue_total)" in guest
+    for store in ("queueReceipts", "surpriseTokens"):
+        assert f"{store}.prune(queue.queue, queue.queue_total)" in guest
+        assert f"{store}.prune(msg.queue, msg.queue_total)" in guest
+
+
+def test_queue_remove_plans_group_a_token_run_before_albums():
+    guest = GUEST_APP.read_text(encoding="utf-8")
+    plan = guest[guest.index("function guestRemovePlan("):]
+    plan = plan[:plan.index("\n}\n")]
+    assert "surpriseTokens.forget" not in plan, (
+        "removing one row never forgets the token the rest of its batch shares")
+    assert plan.index("owner_token") < plan.index("queueReceipts.ownedFor(")
+    admin = ADMIN_APP.read_text(encoding="utf-8")
+    aplan = admin[admin.index("function adminRemovePlan("):]
+    aplan = aplan[:aplan.index("\n}\n")]
+    assert aplan.index("owner_token") < aplan.index("album_id"), (
+        "the host's plan groups a same-token run before it groups by album")
+
+
+_RECEIPT_CAP_HARNESS = r"""
+const fs = require('fs'), vm = require('vm');
+const full = fs.readFileSync(process.argv[1], 'utf8').replace(/\r\n/g, '\n');
+const start = full.indexOf('const queueReceipts = {');
+const src = full.slice(start, full.indexOf('\n};\n', start) + 4);
+const store = {};
+const ctx = { localStorage: { getItem: (k) => (k in store ? store[k] : null), setItem: (k, v) => { store[k] = String(v); } } };
+vm.createContext(ctx);
+vm.runInContext(src + '\n;this.Q = queueReceipts;', ctx);
+const batch = (b) => ({ entries: Array.from({ length: 100 }, (_, i) => ({ track_id: b + i, added_at: 'at' })) });
+for (const b of ['a', 'b', 'c', 'd', 'e', 'f', 'g']) ctx.Q.save(batch(b));
+const list = ctx.Q.load();
+process.stdout.write(JSON.stringify({
+  entries: list.reduce((n, r) => n + (r.entries ? r.entries.length : 1), 0),
+  first: list[0].entries[0].track_id, last: list[list.length - 1].entries[0].track_id,
+}));
+"""
+
+
+def test_guest_receipts_never_hold_more_entries_than_the_queue_can():
+    """While a truncated guest queue skips pruning, receipts can only grow. The
+    queue holds at most 500 rows, so the store keeps at most that many entries
+    and drops the oldest receipts first, leaving room in device storage."""
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node not on PATH")
+    result = subprocess.run([node, "-e", _RECEIPT_CAP_HARNESS, str(GUEST_APP)],
+                            capture_output=True, timeout=30)
+    assert result.returncode == 0, result.stderr.decode("utf-8", "replace")
+    out = json.loads(result.stdout.decode("utf-8"))
+    assert out["entries"] <= 500
+    assert out["last"] == "g0", "the newest receipt is kept"
+    assert out["first"] != "a0", "the oldest receipts go first"
+
+
+_GUEST_PLAN_HARNESS = r"""
+const fs = require('fs'), vm = require('vm');
+const full = fs.readFileSync(process.argv[1], 'utf8').replace(/\r\n/g, '\n');
+const start = full.indexOf('const queueReceipts = {');
+const planAt = full.indexOf('function guestRemovePlan(');
+const src = full.slice(start, full.indexOf('\n}\n', planAt) + 3);
+const store = {};
+const ctx = {
+  localStorage: { getItem: (k) => (k in store ? store[k] : null), setItem: (k, v) => { store[k] = String(v); } },
+  crypto: require('crypto').webcrypto, calls: [], toasts: [], removed: null,
+};
+ctx.api = async (m, p, b) => {
+  ctx.calls.push(b);
+  const asked = b.entries ? b.entries.length : 1;
+  return [200, { ok: true, removed: ctx.removed === null ? asked : ctx.removed }];
+};
+ctx.showToast = (m) => { ctx.toasts.push(m); };
+vm.createContext(ctx);
+vm.runInContext(src + '\n;this.Q = queueReceipts; this.S = surpriseTokens; this.plan = guestRemovePlan;', ctx);
+const { Q, S, plan } = ctx;
+const keys = (b) => (b.entries || [b]).map((e) => e.track_id).join(',');
+const shape = (p) => ({
+  singles: p.singles.map((s) => s.idx),
+  groups: p.albums.map((g) => ({ idxs: g.idxs, label: g.label || null, perRow: (g.rowRemovers || []).length })),
+});
+(async () => {
+  const out = {};
+  const T = S.reserve();
+  const row = (id, tok) => ({ track_id: id, added_at: 'at-' + id, owner_token: tok || null });
+  const A = row('a', T), B = row('b', T), C = row('c', T), D = row('d', T), X = row('x');
+  Q.save({ entries: [A, B, C, D].map((r) => ({ track_id: r.track_id, added_at: r.added_at })) });
+  Q.save({ track_id: 'x', added_at: 'at-x' });
+
+  // Whole queue on screen; the host moved X into the middle of the batch.
+  let p = plan([A, B, X, C, D], { queueTotal: 5 });
+  out.split = shape(p);
+  await p.albums[0].remove();
+  out.splitBar = keys(ctx.calls.pop());
+  out.splitToast = ctx.toasts.pop();
+
+  // Truncated: the guest sees X, A, B; C and D sit beyond the window.
+  p = plan([X, A, B], { queueTotal: 5 });
+  out.truncated = shape(p);
+  await p.albums[0].remove();
+  out.truncatedBar = keys(ctx.calls.pop());
+
+  // One row's own remove takes that row only and keeps the shared token.
+  await p.albums[0].rowRemovers[0]();
+  out.rowBody = ctx.calls.pop();
+  out.tokenKept = S.has(T);
+
+  // Already gone / partly gone wording.
+  ctx.removed = 0; await p.albums[0].remove(); out.goneToast = ctx.toasts.pop();
+  ctx.removed = 1; await p.albums[0].remove(); out.partToast = ctx.toasts.pop();
+  ctx.removed = null;
+
+  // Prune: a truncated queue keeps ownership of rows beyond the window.
+  store['jukeplox.surpriseTokens'] = JSON.stringify([{ t: T, ts: 0 }]);
+  Q.prune([X], 5); S.prune([X], 5);
+  out.keptTruncated = [Q.load().length, S.has(T)];
+  Q.prune([X], 1); S.prune([X], 1);
+  out.prunedWhole = [Q.load().length, S.has(T)];
+
+  // The token store lost the token: the receipt still owns the run, and the
+  // rows' echoed token still labels it a playlist. An album has no token.
+  const E = row('e', 'lost'), F = row('f', 'lost'), G = row('g'), H = row('h');
+  Q.save({ entries: [E, F].map((r) => ({ track_id: r.track_id, added_at: r.added_at })) });
+  Q.save({ entries: [G, H].map((r) => ({ track_id: r.track_id, added_at: r.added_at })) });
+  out.lostAndAlbum = shape(plan([E, F, G, H], { queueTotal: 4 }));
+
+  // A Surprise pick is one row: a chip, never a group.
+  const U = S.reserve();
+  out.surprise = shape(plan([row('s', U), X], { queueTotal: 2 }));
+  console.log(JSON.stringify(out));
+})().catch((e) => { console.error(e); process.exit(1); });
+"""
+
+
+def test_guest_remove_plan_groups_own_playlist_batch_node_vm():
+    """The guest's own playlist batch is one group with the full-height bar and a
+    per-row remove. The bar takes the rows of its run, plus, on a truncated queue,
+    the receipt's rows beyond the window; a row the host moved out of the run
+    stays. One row's remove never forgets the batch's token, and a truncated
+    queue never prunes ownership of rows it cannot see."""
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node not on PATH; the guest plan is covered only structurally")
+    result = subprocess.run([node, "-e", _GUEST_PLAN_HARNESS, str(GUEST_APP)],
+                            capture_output=True, timeout=30)
+    assert result.returncode == 0, result.stderr.decode("utf-8", "replace")
+    out = json.loads(result.stdout.decode("utf-8"))
+    label = "Remove these playlist tracks"
+    assert out["split"] == {"singles": [2], "groups": [
+        {"idxs": [0, 1], "label": label, "perRow": 2}, {"idxs": [3, 4], "label": label, "perRow": 2}]}
+    assert out["splitBar"] == "a,b", "a whole queue on screen: the bar takes its own run only"
+    assert "playlist" in out["splitToast"] and "album" not in out["splitToast"]
+    assert out["truncated"] == {"singles": [0], "groups": [{"idxs": [1, 2], "label": label, "perRow": 2}]}
+    assert out["truncatedBar"] == "a,b,c,d", "a truncated queue: the bar also takes the batch rows beyond the window"
+    assert out["rowBody"] == {"track_id": "a", "added_at": "at-a"}
+    assert out["tokenKept"] is True
+    assert out["goneToast"] == "Already gone"
+    assert "had already left the queue" in out["partToast"]
+    assert out["keptTruncated"] == [2, True]
+    assert out["prunedWhole"] == [1, False]
+    assert out["lostAndAlbum"] == {"singles": [], "groups": [
+        {"idxs": [0, 1], "label": label, "perRow": 2}, {"idxs": [2, 3], "label": None, "perRow": 0}]}
+    assert out["surprise"] == {"singles": [0, 1], "groups": []}
+
+
+_ADMIN_PLAN_HARNESS = r"""
+const fs = require('fs'), vm = require('vm');
+const full = fs.readFileSync(process.argv[1], 'utf8').replace(/\r\n/g, '\n');
+const at = full.indexOf('function adminRemovePlan(');
+const src = full.slice(at, full.indexOf('\n}\n', at) + 3);
+const ctx = { calls: [], toasts: [], deleted: [] };
+ctx.api = async (m, p, b) => { ctx.calls.push([p, b]); return { ok: true, removed: b.entries.length }; };
+ctx.queueRemove = async (i) => { ctx.deleted.push(i); };
+ctx.showToast = (m) => { ctx.toasts.push(m); };
+vm.createContext(ctx);
+vm.runInContext(src + '\n;this.plan = adminRemovePlan;', ctx);
+(async () => {
+  const row = (id, tok, album) => ({ track_id: id, added_at: 'at-' + id, owner_token: tok || null, album_id: album || null });
+  // a2 shares its album with the batch's first row: the album run stops there.
+  const items = [row('p1', 'k', 'al'), row('p2', 'k', 'al'), row('p3', 'k', 'al2'),
+                 row('a1', null, 'al3'), row('a2', null, 'al3'), row('s1', 'one', 'al4'),
+                 row('z1', null, 'al5'), row('q1', 'm', 'al5'), row('q2', 'm', 'al5')];
+  const p = ctx.plan(items, {});
+  const out = {
+    singles: p.singles.map((s) => s.idx),
+    groups: p.albums.map((g) => ({ idxs: g.idxs, label: g.label || null, perRow: (g.rowRemovers || []).length })),
+  };
+  await p.albums[0].remove();
+  const [path, body] = ctx.calls.pop();
+  out.path = path; out.bar = body.entries.map((e) => e.track_id).join(',');
+  out.toast = ctx.toasts.pop();
+  await p.albums[0].rowRemovers[1]();
+  out.deleted = ctx.deleted.pop();
+  console.log(JSON.stringify(out));
+})().catch((e) => { console.error(e); process.exit(1); });
+"""
+
+
+def test_admin_remove_plan_groups_any_playlist_batch_node_vm():
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node not on PATH; the admin plan is covered only structurally")
+    result = subprocess.run([node, "-e", _ADMIN_PLAN_HARNESS, str(ADMIN_APP)],
+                            capture_output=True, timeout=30)
+    assert result.returncode == 0, result.stderr.decode("utf-8", "replace")
+    out = json.loads(result.stdout.decode("utf-8"))
+    assert out["groups"] == [
+        {"idxs": [0, 1, 2], "label": "Remove these playlist tracks", "perRow": 3},
+        {"idxs": [3, 4], "label": None, "perRow": 2},
+        {"idxs": [7, 8], "label": "Remove these playlist tracks", "perRow": 2},
+    ], "a same-token run is one playlist group even across albums; album grouping follows"
+    assert out["singles"] == [5, 6], (
+        "a one-row token (a Surprise pick) is a plain row, and an album run stops at a batch")
+    assert out["path"] == "/api/queue/undo" and out["bar"] == "p1,p2,p3"
+    assert out["toast"] == "Removed 3 playlist tracks"
+    assert out["deleted"] == 1, "one track inside the group stays removable on its own"
+
+
 def test_playlist_match_is_chunked_cached_and_survives_a_failed_chunk():
     browse = BROWSE_JS.read_text(encoding="utf-8")
     sec = _playlist_section(browse)
@@ -5087,18 +5494,19 @@ def test_playlist_match_is_chunked_cached_and_survives_a_failed_chunk():
     assert "_matchCache.get(" in body and "_matchCache.put(" in body
     assert body.index("await _api('POST', '/api/playlist/match'") > body.index("_matchCache.get("), (
         "a cache hit renders without a match call")
-    assert "Matching…" in body, "the bulk slot is disabled as Matching… while chunks are in flight"
+    assert "Matching…" not in body, (
+        "one line reports progress while matching: the summary no longer repeats the progress line")
     assert "couldn’t finish" in body or "couldn\u2019t finish" in body, "a failed chunk keeps the rows and offers Retry"
     # The cache is written once, after the loop, only when no chunk saw the stamp
     # move, and never on the failed path (which returns first and clears the
-    # disabled Matching… placeholder). A Retry resumes a partial only for the
+    # disabled bulk placeholder). A Retry resumes a partial only for the
     # same playlist, upload and stamp.
     loop = body.index("for (let i = rows.length; i < total; i += _PL_CHUNK)")
     failed = body.index("if (failed) {")
     put = body.index("if (!stampMoved) _matchCache.put(")
     assert loop < failed < body.index("return;", failed) < put, "cache write follows the loop and the failed return"
     assert "(body.catalog_version || null) !== version) stampMoved = true" in body
-    assert body.index("slot.innerHTML = ''", failed) < put, "a failed chunk clears the Matching… placeholder"
+    assert body.index("slot.innerHTML = ''", failed) < put, "a failed chunk clears the disabled bulk placeholder"
     assert "_plPartial.key === shown.key && _plPartial.loaded_at === shown.loaded_at" in body
     assert "_plPartial.version === version" in body, "a partial resumes only under the same stamp"
     cache = sec[sec.index("const _matchCache = {"):]
@@ -5121,10 +5529,11 @@ def test_playlist_can_be_removed_and_restored_with_an_undo_toast():
     picker = re.search(r"function _plPickerRow\([^)]*\)\s*\{(.*?)\n  \}\n", sec, re.S).group(1)
     assert "onAction" in picker and "_plRemove(" in picker, "each loaded playlist carries a remove action"
     assert "wrapLabels: true" in picker, "the full name wraps inside the popover"
-    toast = browse[browse.index("function _plActionToast("):]
-    toast = toast[:toast.index("\n  }\n")]
-    assert "_config.toast(text, { action: { label, onAction } })" in toast, (
+    show = sec[sec.index("function _plShowToast(text, action, isUndo)"):]
+    show = show[:show.index("\n  }\n")]
+    assert "_config.toast(text, action ? { action: { label: action.label, onAction: action.onAction } } : undefined)" in show, (
         "the undo toast is the page's own toast with an action; the module has no second toast system")
+    assert "_plActionToast" not in browse, "one helper, _plToast, carries every Playlist tab toast"
     assert "jp-action-toast" not in browse and "_actionToastEl" not in browse
     for page in ("static/guest/app.js", "static/admin/app.js"):
         pg = (ROOT / page).read_text(encoding="utf-8")
@@ -5138,7 +5547,7 @@ def test_playlist_can_be_removed_and_restored_with_an_undo_toast():
         assert ".toast .toast-action { pointer-events: auto" in tpl.read_text(encoding="utf-8")
     rm = sec[sec.index("function _plRemove("):]
     rm = rm[:rm.index("\n  }\n")]
-    assert "_plActionToast(" in rm and "restore(" in rm
+    assert "_plToast(`Removed" in rm and "{ undo: () => {" in rm and "restore(" in rm
     # Removing a playlist that is not shown only refreshes the picker; undo
     # re-shows the removed one only when it was the shown one. Both decided
     # BEFORE the store changes.
@@ -5149,17 +5558,26 @@ def test_playlist_can_be_removed_and_restored_with_an_undo_toast():
     # deliberately: Undo first, then the new trigger, then the file input.
     assert "const fromKeyboard = !!(via && via.keyboard);" in rm, (
         "keyboard-ness comes from the picker; a tapped ✕ holds focus too, so activeElement cannot tell")
-    assert rm.index("const undo = _plActionToast(") < rm.index("if (next) next.focus();")
+    assert rm.index("const undo = _plToast(") < rm.index("if (next) next.focus();")
     shared = (ROOT / "static/shared.js").read_text(encoding="utf-8")
     assert "action.onAction(v, { keyboard: false })" in shared and "act.onAction(opts[activeIdx][0], { keyboard: true })" in shared
     # A stale undo never resurrects over a newer same-name upload, the pending
     # undo is superseded by that upload, and an eviction on undo is reported.
     assert "p.loaded_at > entry.loaded_at)) return { restored: false, evicted: [] }" in store
-    assert "if (!restored) return;" in rm and "_plUndoKey = key;" in rm and "_config.toast(_plEvictedMsg(evicted))" in rm
+    assert "if (!restored) return;" in rm and "_plUndoKey = key;" in rm and "_plToast(_plEvictedMsg(evicted))" in rm
     load = sec[sec.index("function _plLoadParsed("):]
     load = load[:load.index("\n  }\n")]
-    assert "else if (evicted.length) _config.toast(_plEvictedMsg(evicted));" in load
-    assert "else if (_plUndoKey === key) _config.toast(`Loaded" in load
+    # The eviction toast is told only after a write that really happened: a
+    # store that could not be written says so and returns before any toast.
+    assert "else if (evicted.length) _plToast(_plEvictedMsg(evicted));" in load
+    assert load.index("if (!saved.ok) {") < load.index("_plEvictedMsg(evicted)")
+    assert "else if (_plUndoKey === key) _plToast(`Loaded" in load and "{ urgent: true }" in load, (
+        "a re-load of the playlist whose Undo is pending supersedes that Undo")
+    for fn in ("function _plRemove(", "function _plLoadParsed(", "async function _plLoadLink(",
+               "async function _plImportFile(", "function _plPaintChooser("):
+        body = sec[sec.index(fn):]
+        body = body[:body.index("\n  }\n")]
+        assert "_config.toast(" not in body, f"{fn} toasts through _plToast"
 
 
 def test_playlist_sticky_header_pill_and_label_sizes():
@@ -5172,14 +5590,22 @@ def test_playlist_sticky_header_pill_and_label_sizes():
     refresh = re.search(r"function _plRefreshPicker\(\)\s*\{(.*?)\n  \}\n", sec, re.S).group(1)
     assert ".pl-sticky" in refresh and "prepend(" not in refresh
     rail = RAIL_CSS.read_text(encoding="utf-8")
-    sticky = re.search(r"\.pl-sticky\s*\{([^}]*)\}", rail)
-    assert sticky and "sticky" in sticky.group(1) and "background" in sticky.group(1)
-    assert "elev-base" in sticky.group(1), (
+    # The header is docked with the search bar's own rule (one selector list),
+    # so the opaque base --surface needs on translucent schemes is defined once.
+    sticky = re.search(r"\.pl-sticky, #search-bar\s*\{([^}]*)\}", rail)
+    assert sticky and "position: sticky" in sticky.group(1) and "elev-base" in sticky.group(1), (
         "--surface is translucent on some schemes; the header needs the opaque base "
         "#search-bar and the sort popover already use, or rows show through it")
-    pill = re.search(r"\.pl-pill\s*\{([^}]*)\}", rail).group(1)
-    size = float(re.search(r"font-size:\s*\.?(\d*\.?\d+)rem", pill).group(1))
+    assert not re.search(r"\.pl-sticky\s*\{", rail), "no second copy of the docked-bar background"
+    # The probable pill is a .trk-tag in the same selector list; its own rule
+    # adds only the state colour and its placement.
+    tag = re.search(r"\.trk-tag, \.pl-pill\s*\{([^}]*)\}", rail)
+    assert tag, "the probable pill draws its geometry from .trk-tag"
+    size = float(re.search(r"font-size:\s*\.?(\d*\.?\d+)rem", tag.group(1)).group(1))
     assert size >= 0.7, "the probable pill is at least 11px"
+    own = re.search(r"^\.pl-pill\s*\{([^}]*)\}", rail, re.M).group(1)
+    for copied in ("font-size", "padding", "border-radius", "line-height"):
+        assert copied not in own, f".pl-pill re-declares .trk-tag's {copied}"
     assert re.search(r"\.pl-picker \.jp-sortctl-label\s*\{[^}]*text-overflow: ellipsis", rail), (
         "a long playlist name truncates on one line in the trigger")
     row = re.search(r"function _playlistRow\(r\)\s*\{(.*?)\n  \}\n", sec, re.S).group(1)
@@ -5220,8 +5646,11 @@ def test_playlist_second_rig_review_unity_and_states():
     shared = (ROOT / "static/shared.js").read_text(encoding="utf-8")
     # One pill recipe for Load / Add / Retry / Undo; the playlist-only recipes are gone.
     assert re.search(r"\.jp-pill\s*\{", rail) and ".jp-pill-accent" in rail and ".jp-pill:disabled" in rail
-    for dead in (".pl-addall {", ".pl-retry { margin-left: .4rem; padding", "min-height: 40px"):
+    for dead in (".pl-addall {", ".pl-retry { margin-left: .4rem; padding"):
         assert dead not in rail, dead
+    for rule in re.findall(r"\.pl-picker \.jp-sortctl-trigger\s*\{([^}]*)\}", rail):
+        assert "height" not in rule and "padding" not in rule, (
+            "the trigger's height belongs to createSortControl for every instance")
     assert "add.className = 'pl-add jp-pill';" in sec and "retry.className = 'pl-retry jp-pill';" in sec
     # The shared picker keeps its own trigger height; the popover gets room and a two-line clamp.
     assert ".pl-picker .jp-sortctl-trigger { max-width: min(12rem, 100%); }" in rail
@@ -5232,29 +5661,196 @@ def test_playlist_second_rig_review_unity_and_states():
     m = re.search(r"async function renderPlaylistTab\(\)\s*\{(.*?)\n  \}\n", sec, re.S)
     body = m.group(1)
     assert "head.hidden = !(lists.length || _plLoading.size);" in body and "summary.hidden = !shown;" in body
-    assert "summary.querySelector('.pl-count').textContent = 'Matching…';" in body
     assert "'Retry picks up where it stopped'" in body
     assert ".pl-sticky[hidden] { display: none; }" in rail
     refresh = re.search(r"function _plRefreshPicker\(\)\s*\{(.*?)\n  \}\n", sec, re.S).group(1)
     assert "if (head) head.hidden = true; return;" in refresh
     # Header edge and progress strip match the app's existing treatments.
-    sticky = re.search(r"\.pl-sticky\s*\{([^}]*)\}", rail).group(1)
+    sticky = re.search(r"\.pl-sticky, #search-bar\s*\{([^}]*)\}", rail).group(1)
     assert "border-bottom: 1px solid var(--divider)" in sticky and "box-shadow" not in sticky
     assert re.search(r"\.pl-progress\s*\{ margin: [^;]+; \}", rail), "the progress strip is a line, not a bordered card"
-    pill = re.search(r"\.pl-pill\s*\{([^}]*)\}", rail).group(1)
+    pill = re.search(r"\.trk-tag, \.pl-pill\s*\{([^}]*)\}", rail).group(1)
     assert "font-size: .72rem" in pill and "padding: .1rem .5rem" in pill, "the probable pill shares .trk-tag geometry"
     # Artist spelling differences are not a different artist.
     assert "function _plSameArtist(a, b)" in sec and "_plSameArtist(r.entry_artist, r.artist)" in sec
     # The upload message sits above the how-to; the how-to closes with the link guidance.
     card = sec[sec.index("function _plIntakeCard("):]
     card = card[:card.index("\n  }\n")]
-    assert card.index('class="pl-msg"') < card.index('<details class="pl-how">')
+    assert card.index('class="pl-msg"') < card.index('<details class="pl-how settings-disclosure">')
     clear = sec[sec.index("function _plRestoreLead("):]
     clear = clear[:clear.index("\n  }\n")]
     assert "how.open = false" in clear
     assert "'That looks like a Spotify link." in sec, "a short link may not be a playlist at all"
     # Counts are formatted alike on the strip.
     assert "available.toLocaleString()" in body and "(1000).toLocaleString()" in body
+
+
+def test_playlist_tab_chrome_draws_from_shared_recipes_at_40px():
+    """Visual-unity rig review 2026-12-26: the tab's remaining copied styles
+    collapse into the shared definitions they copied, and its small targets
+    reach 40px in those shared definitions, so both pages measure the same."""
+    rail = RAIL_CSS.read_text(encoding="utf-8")
+    shared = (ROOT / "static/shared.js").read_text(encoding="utf-8")
+    sheet = shared[shared.index("function _ensureSortControlStyles("):shared.index("function createSortControl(")]
+    sheet = sheet.replace(" ", "").replace("\n", "")
+    # The shared pill and the shared sort trigger are 40px, each in its one definition.
+    pill = re.search(r"\.jp-pill\s*\{([^}]*)\}", rail).group(1)
+    assert "min-height: 40px" in pill
+    trig = re.search(r"\.jp-sortctl-trigger\{([^}]*)\}", sheet).group(1)
+    assert "min-height:40px" in trig and "box-sizing:border-box" in trig
+    act = re.search(r"\.jp-sortctl-act\{([^}]*)\}", sheet).group(1)
+    assert "width:40px" in act and "height:40px" in act, "the picker's remove ✕ is a 40px target"
+    assert ".jp-sortctl-act::before" not in sheet, "the old invisible hit area is gone with the real size"
+    # One field recipe: the paste field and both search boxes.
+    field = re.search(r"\.jp-field\s*\{([^}]*)\}", rail).group(1)
+    assert "min-height: 40px" in field and "font-size: 1rem" in field and "background: var(--surface2)" in field
+    assert re.search(r"\.jp-field:focus\s*\{[^}]*border-color: var\(--accent-ui", rail)
+    link = re.search(r"\.pl-link-input\s*\{([^}]*)\}", rail).group(1)
+    for copied in ("padding", "border", "background", "font-size"):
+        assert copied not in link, f".pl-link-input re-declares the field's {copied}"
+    assert "the search box's field look" not in rail and "The search boxes' geometry" not in rail
+    for tpl, sel in ((GUEST_TEMPLATE, "#search-bar input {"), (ADMIN_TEMPLATE, ".admin-shell #search-input {")):
+        src = tpl.read_text(encoding="utf-8")
+        assert re.search(r'<input type="search" id="search-input" class="jp-field"', src), tpl.name
+        rule = src[src.index(sel):]
+        rule = rule[:rule.index("}")]
+        for copied in ("padding:", "background", "border-radius", "font-size"):
+            assert copied not in rule, f"{tpl.name}: the search box re-declares the field's {copied}"
+    # The file button takes the full-width action shape and keeps its solid fill.
+    wide = re.search(r"\.jp-action-wide\s*\{([^}]*)\}", rail).group(1)
+    assert "border-radius: 10px" in wide and "border: 1px solid var(--border)" in wide and "font-weight: 700" in wide
+    assert "min-height: 40px" in wide
+    fbtn = re.search(r"\.pl-file-btn\s*\{([^}]*)\}", rail).group(1)
+    assert "var(--accent-grad" in fbtn and "var(--on-accent)" in fbtn
+    for copied in ("padding", "border-radius", "font-size", "font-weight"):
+        assert copied not in fbtn, f".pl-file-btn re-declares the wide action's {copied}"
+    # The Settings disclosure is shared, unchanged, and the export help uses it.
+    admin = ADMIN_TEMPLATE.read_text(encoding="utf-8")
+    assert ".settings-disclosure" not in admin[:admin.index("</style>")], "the disclosure style moved to rail.css"
+    assert ".settings-disclosure { margin-top: .4rem; }" in rail
+    assert ".settings-disclosure > summary { cursor: pointer; font-size: .8rem; color: var(--muted); }" in rail
+    assert not re.search(r"\.pl-how summary\s*\{[^}]*color", rail), "no second disclosure colour"
+    how = re.search(r"\.pl-how > summary\s*\{([^}]*)\}", rail).group(1)
+    assert "min-height: 40px" in how, "the export help link is a 40px target"
+    # The idle nudge is the shared pill; its own rule keeps only placement.
+    pb = PLAYBACK_JS.read_text(encoding="utf-8")
+    assert 'class="np-nudge jp-pill"' in pb
+    queue = QUEUE_CSS.read_text(encoding="utf-8")
+    nudge = re.search(r"\.np-nudge\s*\{([^}]*)\}", queue).group(1)
+    for copied in ("padding", "background", "border", "font-size"):
+        assert copied not in nudge, f".np-nudge re-declares the pill's {copied}"
+    assert ".np-nudge:hover" not in queue, "the pill's hover (pointer devices only) applies"
+    # A landscape phone: the header compacts onto one line and stays docked.
+    land = re.search(r"@media \(orientation: landscape\) and \(max-height: 500px\)\s*\{(.*?)\n\}", rail, re.S)
+    assert land and ".pl-sticky" in land.group(1) and ".pl-summary" in land.group(1)
+    assert "position" not in land.group(1), "the compact header stays sticky"
+
+
+def test_playlist_library_filter_starts_from_the_hit_rate_and_remembers():
+    """An "Only in library" / "Show all" pill in the summary strip. Hidden
+    while matching; when matching finishes it starts from the device's
+    remembered choice, else on when fewer than half the rows can play (rows
+    held by the Plex lock cannot). A list matched while the person scrolled
+    past the first screen keeps every row until the next visit. The summary
+    says how many rows are hidden."""
+    browse = BROWSE_JS.read_text(encoding="utf-8")
+    sec = _playlist_section(browse)
+    body = _pl_fn_body(sec, "async function renderPlaylistTab()")
+    assert "<span class=\"pl-filter-slot\"></span><span class=\"pl-bulk-slot\"></span>" in body
+    start = body.index("_plStartFilter(host, matched);")
+    assert body.index("progress.remove();") < start and body.index("if (failed) {") < start, (
+        "the toggle is hidden while matching and on a failed match; it appears once matching finishes")
+    assert "_plOnly = false;" in body[:body.index("await _api('GET', '/api/scan-status')")], (
+        "every render starts with all rows shown")
+    assert "const _PL_ONLY_KEY = 'jukeplox.playlists.onlyInLibrary';" in sec
+    assert sec.count("_PL_ONLY_KEY") == 3, "one key: declared, read once, written once"
+    pref = _pl_fn_body(sec, "function _plOnlyPref()")
+    assert "localStorage.getItem(_PL_ONLY_KEY)" in pref and "typeof v === 'boolean'" in pref
+    playable = _pl_fn_body(sec, "function _plPlayableCount()")
+    assert "r.track_id && !_plexLocked(r)" in playable, "Plex-held rows count as not playable, as for Add all"
+    begin = _pl_fn_body(sec, "function _plStartFilter(host, matched)")
+    assert "pref !== null ? pref : playable * 2 < _plRows.length" in begin
+    assert "playable > 0 && playable < _plRows.length" in begin, (
+        "no toggle at 100% playable, and none at 0 (every row shows with the none-in-library line)")
+    assert "if (!matched || _plWithinFirstScreen())" in begin and "_plOnlyDeferred = true" in begin
+    flip = _pl_fn_body(sec, "function _plApplyOnly(on, remember)")
+    assert "if (remember) _lsWrite(_PL_ONLY_KEY, on);" in flip and "_plOnlyDeferred = null;" in flip
+    assert "classList.toggle('pl-only-lib', on)" in flip
+    paint = _pl_fn_body(sec, "function _plPaintFilter()")
+    assert "pill.className = 'pl-only jp-pill';" in paint, "the toggle is the shared pill"
+    assert "_plOnly ? 'Show all' : 'Only in library'" in paint
+    assert "hidden`" in paint and "(total - playable).toLocaleString()" in paint
+    assert "e.stopPropagation()" in paint and "const keep = _plAnchorNow();" in paint and "_plPlace(keep)" in paint, (
+        "flipping the filter keeps the person on the row they were looking at")
+    first = _pl_fn_body(sec, "function _plWithinFirstScreen()")
+    assert "owner.clientHeight" in first and "owner === el ? el.scrollTop" in first
+    rail = RAIL_CSS.read_text(encoding="utf-8")
+    assert ".pl-rows.pl-only-lib .pl-unavailable { display: none; }" in rail
+    assert 'body[data-source-lock="plex"] .pl-rows.pl-only-lib .no-plex-hold { display: none; }' in rail
+    assert ".pl-filter-slot:empty { display: none; }" in rail
+    assert ".pl-summary[hidden] { display: none; }" in rail, (
+        "the strip's display:flex would otherwise keep a hidden summary 2.6rem tall")
+
+
+def test_playlist_summary_names_a_possible_next_step():
+    """A cut Spotify playlist says how to load the rest, a playlist of podcast
+    episodes says why nothing matched, one with nothing in the library says
+    so, and a failed match never leaves the strip empty."""
+    sec = _playlist_section(BROWSE_JS.read_text(encoding="utf-8"))
+    body = _pl_fn_body(sec, "async function renderPlaylistTab()")
+    assert "upload a shorter export" not in body, "Exportify cannot export part of a playlist"
+    assert "split the playlist in Spotify and export the rest.</span>" in body
+    assert "shown.entries.every(e => e.unavailable)" in body and "shown.source !== 'youtube'" in body
+    assert "'This playlist holds only podcast episodes, which can\\u2019t be matched.'" in body
+    assert "`None of these ${rows.length.toLocaleString()} ${unit} are in the library.`" in body
+    failed = body[body.index("if (failed) {"):]
+    failed = failed[:failed.index("return;")]
+    assert "summary.querySelector('.pl-count').textContent = '';" not in failed
+    assert "of the first ${rows.length.toLocaleString()}</b> in the library" in failed
+    assert "summary.hidden = !rows.length;" in failed, "with nothing matched the strip hides rather than sits empty"
+
+
+def test_playlist_keeps_its_place_across_tabs_load_and_repick():
+    """The place in the list is the playlist key, its loaded_at, a row index
+    and an offset. A passive, frame-throttled scroll listener records it only
+    while the view is active (re-checked inside the frame, so a tab switch
+    cannot record zeros); the tab's later activations put it back with an
+    instant scrollTop. ＋ Load and Escape open and close the card without
+    losing the place, and re-picking the shown playlist does not re-render."""
+    browse = BROWSE_JS.read_text(encoding="utf-8")
+    sec = _playlist_section(browse)
+    paint = _pl_fn_body(sec, "function _plPaintRows(target, list, from)")
+    assert "row.dataset.plIdx = String((from || 0) + i);" in paint, (
+        "rows carry their index: a playlist can repeat a track and unavailable rows have no id")
+    body = _pl_fn_body(sec, "async function renderPlaylistTab()")
+    assert "_plPaintRows(rowsHost, rows.slice(from), from);" in body
+    rec = _pl_fn_body(sec, "function _plOnScroll()")
+    assert "requestAnimationFrame(" in rec
+    frame = rec[rec.index("requestAnimationFrame("):]
+    assert "classList.contains('active')" in frame and "_plPlacing" in frame
+    assert "{ capture: true, passive: true }" in sec and "addEventListener('scroll', _plOnScroll" in sec
+    now = _pl_fn_body(sec, "function _plAnchorNow()")
+    assert "_scrollOwner(el)" in now and "loaded_at: _plShownRef.loaded_at" in now and "+row.dataset.plIdx" in now
+    place = _pl_fn_body(sec, "function _plPlace(a)")
+    assert "a.loaded_at !== _plShownRef.loaded_at" in place and "owner.scrollTop +=" in place
+    assert "getClientRects().length" in place, "a row the filter hides gives way to the nearest shown row"
+    assert "_plPlacing = _plAnchor && shown" in body and "if (_plPlacing && _plPlace(_plPlacing)) _plPlacing = null;" in body, (
+        "a re-render of the same playlist waits for the row, then puts the list back")
+    act = browse[browse.index("function activateView(viewId)"):]
+    act = act[:act.index("\n  }\n")]
+    branch = act[act.index("viewId === 'playlist-view'"):]
+    assert "_plReturnToPlace();" in branch
+    back = _pl_fn_body(sec, "function _plReturnToPlace()")
+    assert "if (_plOnlyDeferred) _plApplyOnly(true, false);" in back and "_plPlace(_plAnchor);" in back
+    picker = _pl_fn_body(sec, "function _plPickerRow(lists, shownKey)")
+    assert "_plSetCardOpen(card.hidden)" in picker
+    assert "if (!_plShownRef || _plShownRef.key !== k) renderPlaylistTab();" in picker, (
+        "re-picking the playlist already shown leaves the list where it is")
+    card = _pl_fn_body(sec, "function _plSetCardOpen(open)")
+    assert "_plCardReturn = _plAnchorNow();" in card and "f.focus({ preventScroll: true })" in card
+    assert "add.focus({ preventScroll: true })" in card
+    assert "aria-expanded" in card
+    assert "e.key === 'Escape' && el.querySelector('.pl-add')" in body and "_plSetCardOpen(false)" in body
 
 
 # ── YouTube playlist links (Playlist tab second intake) ───────────────────────
@@ -5367,9 +5963,223 @@ def test_playlist_section_contacts_only_this_server():
     sec = _playlist_section(BROWSE_JS.read_text(encoding="utf-8"))
     assert sec.count("fetch(") == 1, "the only fetch the section makes itself is the multipart upload"
     targets = re.findall(r"_api\('[A-Z]+',\s*'([^']+)'", sec)
-    assert set(targets) <= {"/api/scan-status", "/api/playlist/match", "/api/playlist/youtube"}, targets
+    # /api/queue/undo is the Add toast's Undo: the same server's entry-removal route.
+    assert set(targets) <= {"/api/scan-status", "/api/playlist/match", "/api/playlist/youtube",
+                            "/api/queue/undo"}, targets
     assert "googleapis" not in sec, (
         "the browser never reads YouTube itself; the server does, with the host's key")
+
+
+# ── Intake and read robustness (2026-12-26 party-scale review) ────────────────
+# Loading files and links behaves predictably under overlap, failure, a full
+# device store and several open tabs, and the chooser loads several playlists
+# from one file. The repo has no JS runner: the link patterns run in Python and
+# the rest is held by source pins.
+
+def _pl_fn_body(sec: str, signature: str) -> str:
+    body = sec[sec.index(signature):]
+    return body[:body.index("\n  }\n")]
+
+
+def test_link_patterns_take_quote_and_colon_prefixes_and_the_playlist_link_wins():
+    sec = _playlist_section(BROWSE_JS.read_text(encoding="utf-8"))
+    yt = _yt_pattern(sec)
+    pl = "PLq3Zr8_Mn-v2Xw7"
+    link = f"https://www.youtube.com/playlist?list={pl}"
+    for text in (f'"{link}"', f"Link:{link}", f"\u201c{link}\u201d", f"'{link}'"):
+        m = yt.search(text)
+        assert m and m.group(1) == link, f"the link is found without its quotes: {text}"
+    music = f"https://music.youtube.com/browse/VL{pl}"
+    assert yt.search(f"Party list: {music}").group(1) == music
+    # The identifier pattern reads list= and a YouTube Music browse/VL link,
+    # and finds nothing in a lone video link.
+    m = re.search(r"const _PL_YT_LIST_ID = /(.*)/;", sec)
+    assert m, "the playlist identifier pattern must be a single regex literal"
+    ident = re.compile(m.group(1))
+    assert ident.search(link).group(1) == pl and ident.search(music).group(1) == pl
+    assert not ident.search("https://www.youtube.com/watch?v=dQw4w9WgXcQ"), "a lone video link is not a playlist"
+    assert "const m = _PL_YT_LIST_ID.exec(link || '');" in _pl_fn_body(sec, "function _plYouTubeId(link)")
+    # A paste holding a watch link before a playlist link resolves to the
+    # playlist: every match is scanned and the first with an identifier wins.
+    paste = "watch this https://youtu.be/dQw4w9WgXcQ then queue " + link
+    found = [g for g in (mm.group(1) for mm in yt.finditer(paste))]
+    assert [g for g in found if ident.search(g)][0] == link
+    fn = _pl_fn_body(sec, "function _plYouTubeLinkIn(text)")
+    assert "new RegExp(_PL_YT_IN_TEXT.source, 'gi')" in fn and "if (_plYouTubeId(m[1])) return m[1];" in fn, (
+        "the literal keeps its flagless /…/i form for the pins; the scan uses a global copy")
+    assert "_PL_YT_IN_TEXT.exec(text" in fn and "return first[1];" in fn, "with no playlist link the first link still routes"
+
+
+def test_spotify_album_and_track_links_get_the_export_guidance():
+    browse = BROWSE_JS.read_text(encoding="utf-8")
+    sec = _playlist_section(browse)
+    item = _spotify_item_pattern(sec)
+    for text in ("https://open.spotify.com/album/4aZq9Lm2Np7Rt5Vx8Ky3Wb",
+                 "listen: https://open.spotify.com/intl-fr/track/4aZq9Lm2Np7Rt5Vx8Ky3Wb?si=x1",
+                 "spotify:album:4aZq9Lm2Np7Rt5Vx8Ky3Wb"):
+        assert item.search(text), f"should get the export guidance: {text}"
+    for text in ("https://open.spotify.com/artist/4aZq9Lm2Np7Rt5Vx8Ky3Wb", "album track"):
+        assert not item.search(text), f"should run an ordinary search: {text}"
+    wire = browse[browse.index("function _wireSearch()"):browse.index("async function doSearch(")]
+    route = wire.index("if (q && _PL_SPOTIFY_ITEM_IN_TEXT.test(q) && _plTabReachable()) { _playlistRouteLink(input); return; }")
+    assert route < wire.index("searchTimer = setTimeout(() => doSearch(q), 400)"), (
+        "the search box hands an album or track link to the tab's guidance before the debounce")
+    form = sec[sec.index("form.addEventListener('submit'"):]
+    form = form[:form.index("\n    });")]
+    assert "if (!_plYouTubeLinkIn(text) && _PL_SPOTIFY_ITEM_IN_TEXT.test(text)) { _plApplyLinkGuide(card); return; }" in form, (
+        "the Load field gives the same guidance")
+
+
+def test_a_superseded_multi_playlist_upload_does_not_open_its_chooser():
+    """An upload holding several playlists that lands after the person moved
+    on (a newer upload or read, a picker change, the tab hidden) is announced
+    with a toast, as late single-playlist results are; it never reopens the
+    card with its chooser over what the person is doing now."""
+    browse = BROWSE_JS.read_text(encoding="utf-8")
+    fn = browse[browse.index("async function _plImportFile("):]
+    fn = fn[:fn.index("\n  }\n")]
+    chooser = fn.index("_plShowChooser(live, body.playlists)")
+    guard = fn.rfind("if (!current || !_plTabReachable())", 0, chooser)
+    assert guard != -1, "the chooser opens only for the current, reachable upload"
+    assert "_plLateToast(" in fn[guard:chooser], "a late multi-playlist upload is announced, not opened"
+
+
+def test_load_actions_are_ordered_by_one_intent_counter():
+    sec = _playlist_section(BROWSE_JS.read_text(encoding="utf-8"))
+    assert "let _plIntent = 0;" in sec and "const _plReading = new Set();" in sec
+    link = _pl_fn_body(sec, "async function _plLoadLink(link, card, fromField)")
+    assert link.index("if (id && _plLoading.has(loadKey)) return;") < link.index("const intent = ++_plIntent;"), (
+        "the bump comes after the same-link dedupe, so pasting one link twice does not make the first read stale")
+    assert "const current = intent === _plIntent;" in link
+    assert "_plLoadParsed(Object.assign(body.playlists[0], { intent }));" in link
+    assert "_plReading.add(token)" in link and "_plReading.delete(token)" in link
+    assert "b.disabled = _plReading.size > 0;" in link, "the Load field stays serial until no read is running"
+    assert "if (field && field.value.trim() === link.trim()) field.value = '';" in link, (
+        "a second link typed while the read ran stays in the field for one tap")
+    upload = _pl_fn_body(sec, "async function _plImportFile(file, card)")
+    assert upload.index("const intent = ++_plIntent;") < upload.index("fetch('/api/playlist/import'")
+    assert "_plLoadParsed(Object.assign(body.playlists[0], { intent }));" in upload
+    store = sec[sec.index("const _playlistStore = {"):]
+    store = store[:store.index("\n  };\n")]
+    set_shown = store[store.index("setShown(key) {"):]
+    assert set_shown.index("_plIntent++;") < set_shown.index("this._pin(key);"), "a picker change overtakes running loads"
+    assert "_plIntent++;" in _pl_fn_body(sec, "function _plRemove(key, via)")
+    assert "_plIntent++;" in _pl_fn_body(sec, "function _plPickChoice(i)")
+    parsed = _pl_fn_body(sec, "function _plLoadParsed(p)")
+    late = parsed.index("const late = p.intent != null && p.intent !== _plIntent;")
+    assert late < parsed.index("_playlistStore.setShown(key);")
+    assert "_plLateToast(`Loaded “${p.name}”`, { action: { label: 'Show', onAction:" in parsed, (
+        "a stale result is stored and offered with Show instead of taking over")
+    assert "if (_plTabReachable()) _plToast(text, opts);" in _pl_fn_body(sec, "function _plLateToast(text, opts)"), (
+        "no late toast while the host has the tab hidden")
+    card = _pl_fn_body(sec, "function _plIntakeCard(open)")
+    assert "if (_plReading.size) {" in card and "_PL_YT_READING" in card, (
+        "Reading… is painted from the reads still running, so a rebuilt card keeps it")
+    assert "msg.textContent === _PL_YT_READING" in _pl_fn_body(sec, "function _plIdleMsg(msg)") and "!_plReading.size" in _pl_fn_body(sec, "function _plIdleMsg(msg)")
+
+
+def test_storage_writes_report_success_and_damaged_records_are_skipped():
+    sec = _playlist_section(BROWSE_JS.read_text(encoding="utf-8"))
+    lsw = _pl_fn_body(sec, "function _lsWrite(key, list)")
+    assert "return true;" in lsw and "return false;" in lsw, "_lsWrite says whether it wrote"
+    store = sec[sec.index("const _playlistStore = {"):]
+    store = store[:store.index("\n  };\n")]
+    save = store[store.index("save(name, entries, truncated, youtubeId) {"):]
+    save = save[:save.index("\n    },")]
+    assert "localStorage.removeItem(_PL_MATCH_KEY)" in save and save.count("this._write(list.slice(0, _PL_CAP))") == 2, (
+        "a full store drops the match cache and retries the write once")
+    assert "evicted: ok ? list.slice(_PL_CAP) : []" in save, "eviction is reported only for a write that happened"
+    assert "load() { return _lsList(_PL_KEY).filter(p => this._ok(p)); }" in store
+    ok = store[store.index("_ok(p) {"):]
+    ok = ok[:ok.index("\n    },")]
+    assert "Array.isArray(p.entries)" in ok and "typeof p.key === 'string'" in ok and "typeof p.name === 'string'" in ok
+    parsed = _pl_fn_body(sec, "function _plLoadParsed(p)")
+    assert "if (!saved.ok) { _plNotKept(p.name, late); return null; }" in parsed
+    kept = _pl_fn_body(sec, "function _plNotKept(name, late)")
+    assert "Couldn’t keep" in kept and "card.hidden = false;" in kept, (
+        "the person is told the playlist could not be kept and the card stays open")
+
+
+def test_the_shown_playlist_is_per_tab_and_other_tabs_refresh_the_picker():
+    sec = _playlist_section(BROWSE_JS.read_text(encoding="utf-8"))
+    store = sec[sec.index("const _playlistStore = {"):]
+    store = store[:store.index("\n  };\n")]
+    shown = store[store.index("shown() {"):]
+    shown = shown[:shown.index("\n    },")]
+    assert "sessionStorage.getItem(_PL_SHOWN_KEY)" in shown and "localStorage.getItem(_PL_SHOWN_KEY)" in shown, (
+        "the shown key is per browser tab, seeded from the device's last shown playlist")
+    assert "sessionStorage.setItem(_PL_SHOWN_KEY, key)" in store
+    resolve = store[store.index("resolve() {"):]
+    assert "if (shownKey) this._pin(shownKey);" in resolve, (
+        "a fallback choice is pinned, so another tab's load does not move this tab's picker")
+    listener = _pl_fn_body(sec, "function _plOnStorage(e)")
+    assert "e.key !== _PL_KEY" in listener and "_plRefreshPicker();" in listener and "renderPlaylistTab();" in listener
+    mount = BROWSE_JS.read_text(encoding="utf-8")
+    mount = mount[mount.index("function mountBrowser("):]
+    assert "window.addEventListener('storage', _plOnStorage);" in mount, (
+        "wired at mount, not at module load, so the node harness can load the module")
+
+
+def test_failures_blame_the_jukebox_unless_the_server_names_the_cause():
+    sec = _playlist_section(BROWSE_JS.read_text(encoding="utf-8"))
+    detail = _pl_fn_body(sec, "function _plDetail(body)")
+    assert "typeof d.category === 'string'" in detail, "only a body with our own category names the cause"
+    assert "const _PL_JUKEBOX_LINK = 'The jukebox had a problem reading that link. Try again in a minute.';" in sec
+    assert "const _PL_JUKEBOX_FILE = 'The jukebox had a problem reading that file. Try again in a minute.';" in sec
+    link = _pl_fn_body(sec, "async function _plLoadLink(link, card, fromField)")
+    assert "(status === 0 ? _PL_NO_REACH : _PL_JUKEBOX_LINK)" in link, (
+        "a proxy 502 or a server error is the jukebox's problem, never YouTube's")
+    assert "could not be reached" not in link
+    upload = _pl_fn_body(sec, "async function _plImportFile(file, card)")
+    assert "(status === 0 ? _PL_NO_REACH : _PL_JUKEBOX_FILE)" in upload
+    assert "if (how && status === 400 && d) how.open = true;" in upload, (
+        "only the parser's own refusal blames the file and opens the export steps")
+    for body in (link, upload):
+        assert "d.category === 'playlist_hidden') { _plAnnounceTabOff(d.message); _plHiddenByServer(); return; }" in body
+
+
+def test_chooser_stays_open_marks_loaded_entries_and_uses_the_option_row_look():
+    sec = _playlist_section(BROWSE_JS.read_text(encoding="utf-8"))
+    card = _pl_fn_body(sec, "function _plIntakeCard(open)")
+    assert 'accept=".csv,.json,.zip,text/csv,application/json,application/zip"' in card, "zip exports can be picked"
+    assert "card.hidden = !(open || _plChooser);" in card and "if (_plChooser) _plPaintChooser(card);" in card, (
+        "a render rebuilds the card; an open chooser comes back and holds the card open")
+    assert 'class="pl-link-input jp-field"' in card and 'class="pl-file-btn jp-action-wide"' in card
+    paint = _pl_fn_body(sec, "function _plPaintChooser(card, focusIndex)")
+    assert "p.key === s.key && p.loaded_at === s.loaded_at" in paint, (
+        "marks are recomputed from the store, so a pick that evicted an earlier pick clears its mark")
+    assert "cancel.className = 'pl-cancel jp-pill';" in paint and "'<div class=\"pl-choices\"></div>'" in paint
+    assert "e.key === 'Escape'" in paint and "_plClearChooser()" in paint
+    pick = _pl_fn_body(sec, "function _plPickChoice(i)")
+    assert "if (stillThere) { _playlistStore.setShown(s.key); renderPlaylistTab(); }" in pick, (
+        "picking an entry already loaded only shows it")
+    assert "if (saved) ch.picked.set(i, { key: saved.key, loaded_at: saved.loaded_at });" in pick, (
+        "a pick that fails to store marks nothing and changes no view")
+    clear = _pl_fn_body(sec, "function _plClearChooser()")
+    assert "_plChooser = null;" in clear
+    upload = _pl_fn_body(sec, "async function _plImportFile(file, card)")
+    assert upload.index("_plClearChooser();") < upload.index("fetch('/api/playlist/import'"), "a new upload clears the chooser"
+    rail = RAIL_CSS.read_text(encoding="utf-8")
+    choice = re.search(r"\.pl-choice\s*\{([^}]*)\}", rail).group(1)
+    assert "min-height: 44px" in choice and "font: inherit" in choice, "rows take the option row's height and the page font"
+    choices = re.search(r"\.pl-choices\s*\{([^}]*)\}", rail).group(1)
+    assert "max-height" in choices and "overflow-y: auto" in choices, "the list scrolls inside a bounded height"
+    assert not re.search(r"\.pl-cancel\s*\{[^}]*background: none", rail), "Cancel is the standard pill"
+
+
+def test_playlist_toasts_share_one_slot_and_an_undo_fires_once():
+    sec = _playlist_section(BROWSE_JS.read_text(encoding="utf-8"))
+    toast = _pl_fn_body(sec, "function _plToast(text, opts)")
+    assert "o.undo ? { label: 'Undo', onAction: o.undo } : o.action" in toast
+    once = _pl_fn_body(sec, "function _plOnce(action)")
+    assert "if (fired) return;" in once and "fired = true;" in once, "Undo fires once, even on a double tap"
+    assert "queueMicrotask(_plFlushToasts)" in toast, "messages that arrive together are combined into one toast"
+    flush = _pl_fn_body(sec, "function _plFlushToasts()")
+    assert "if (_plSlotBusy()) { _plWatchSlot(); return; }" in flush and ".join(' \\u00b7 ')" in flush
+    watch = _pl_fn_body(sec, "function _plWatchSlot()")
+    assert "new MutationObserver(" in watch and "attributeFilter: ['class']" in watch, (
+        "a waiting message shows when the live Undo (or a page toast that replaced it) goes")
+    assert "One action toast for the module (neither page has one)" not in sec, "the old module-toast comment is gone"
 
 
 def test_spotify_guidance_names_spotify_and_only_spotify_opens_the_export_steps():
@@ -5410,45 +6220,83 @@ def test_shared_js_passes_the_youtube_flag_and_the_module_guards_it():
         "an older caller that omits the flag must not clobber it")
 
 
-def test_admin_youtube_key_control_has_its_own_save_and_is_never_hydrated_with_the_key():
+def test_admin_youtube_key_row_saves_with_save_settings_and_is_never_hydrated_with_the_key():
+    """The key row is a normal deferred Settings row: typing a key marks it
+    NEEDS SAVE and UNSAVED, Save Settings or the unsaved-changes bar saves it,
+    there is no separate Save key button, and Clear stays. The key still goes
+    to its own route, checked with Google, and never enters the batched body."""
     tpl = ADMIN_TEMPLATE.read_text(encoding="utf-8")
-    row = tpl[tpl.index('<div class="panel-row" id="youtube-key-row" data-save-mode="own">'):]
+    assert 'data-save-mode="own"' not in tpl, "the key row has no own-save mode"
+    assert "btn-save-youtube-key" not in tpl, "the separate Save key button is gone"
+    row = tpl[tpl.index('<div class="panel-row" id="youtube-key-row">'):]
     row = row[:row.index("\n      </div>\n")]
     assert 'class="reject-detail"' in row and "#f87171" not in row, "errors use the page's reject-detail recipe"
     assert "youtube-key-saved" not in row, "a stored key shows as the placeholder plus Clear, not a bespoke span"
-    assert 'class="btn btn-sm btn-secondary" id="btn-clear-youtube-key"' in row
+    assert 'class="btn btn-sm btn-secondary" id="btn-clear-youtube-key" hidden' in row, "Clear stays"
     assert "How do I get a key?" in row
-    assert "#youtube-key-row > .radio-group { flex: 1 1 18rem; min-width: 0; }" in tpl, (
-        "the row's controls wrap inside the control column on desktop and under the label on a "
-        "phone like every other row, never squeezed (rig review P1, round 2)")
     assert '<input id="youtube-key" type="password"' in row, "the key field is a password field"
-    assert 'id="btn-save-youtube-key" disabled' in row and 'id="btn-clear-youtube-key" hidden' in row
-    assert 'class="btn btn-primary btn-sm" id="btn-save-youtube-key"' in row, (
-        "Save reuses the Settings page's button recipe")
     assert "YouTube Data API v3 enabled and no application restriction" in row
     assert 'class="field-note"' in row, "the help line is the page's .field-note"
     settings = tpl[tpl.index('id="guest-bulk-add-note"'):tpl.index('id="btn-save-settings"')]
     assert 'id="youtube-key-row"' in settings and settings.index('id="youtube-key-row"') < settings.index('id="facet-playlist"'), (
         "the key control sits with the Playlist rows, inside Settings, above Save Settings")
     app = ADMIN_APP.read_text(encoding="utf-8")
+    assert "btn-save-youtube-key" not in app
     block = app[app.index("// YouTube key (Setup → Settings)"):]
     block = block[:block.index("\n})();\n")]
+    assert "document.addEventListener('jp:settings-save', async () => {" in block, (
+        "the key saves when Save Settings fires, not from a button of its own")
     assert "fetch('/admin/youtube-key', {\n        method: 'POST'" in block
     assert "fetch('/admin/youtube-key', { method: 'DELETE' })" in block
     for cat in ("key_restricted", "key_refused", "quota"):
         assert f"cat === '{cat}'" in block, f"the save branches on {cat}"
-    assert "save.disabled = busy || !input.value.trim()" in block, (
-        "Save is disabled while the field is empty or a check is running")
+    assert "if (!key || busy) return;" in block, "an empty field or a running check sends nothing"
     assert "confirm('Clear the YouTube key?" in block, "Clear asks once with the page's confirm"
-    assert "tag.textContent = instant ? 'instant' : own ? 'own save' : 'needs save';" in app, (
-        "the own-save row carries the same tag recipe as every other Settings row")
+    save = app[app.index("document.getElementById('btn-save-settings').addEventListener('click'"):]
+    save = save[:save.index("\n});\n")]
+    assert "document.dispatchEvent(new CustomEvent('jp:settings-save'));" in save
+    assert save.index("new CustomEvent('jp:settings-save')") < save.index("await api('POST', '/admin/settings', body)"), (
+        "the key is sent whether or not the batched body is accepted")
+    assert "youtube" not in save.replace("jp:settings-save", ""), "the key never enters the batched body"
+    bar = app[app.index("if (e.target.closest('#pending-save')) {"):]
+    bar = bar[:bar.index("} else if")]
+    assert "document.getElementById('btn-save-settings')" in bar and "btn.click()" in bar, (
+        "the unsaved-changes bar drives Save Settings, so it fires the same event")
+    tag = app[app.index("function tagRows() {"):]
+    tag = tag[:tag.index("\n  }\n")]
+    assert "const deferred = row.id === 'youtube-key-row' || FIELDS.some(f => rowFor(f) === row);" in tag, (
+        "the key row is tagged as a deferred row without joining the batched field registry")
+    assert "tag.textContent = instant ? 'instant' : 'needs save';" in tag
+    assert "own save" not in app and "saveMode === 'own'" not in app
     assert "if (ykInput.value.trim()) dirty.push(YOUTUBE_KEY);" in app, (
         "a typed but unsaved key counts in the unsaved-changes bar and the leave-Setup guard")
     assert "youtube_key" not in app[app.index("const FIELDS"):app.index("const GROUPS")], (
-        "the key is not a batched settings field, so it never joins Save Settings or the unsaved count")
+        "the key is not a batched settings field, so it never joins the batched body")
     hydrate = app[app.index("// YouTube key: only whether one is stored ever reaches the page."):]
     hydrate = hydrate[:hydrate.index("});") + 3]
     assert "s.youtube_key_set !== true" in hydrate and ".value" not in hydrate
+
+
+def test_settings_controls_sit_beside_their_labels_and_the_toast_clears_the_gear():
+    """2026-12-26 rig review at 1024 px: rows whose controls were wider than the
+    space beside the label dropped the whole group under it, and the admin
+    toast covered the appearance gear."""
+    tpl = ADMIN_TEMPLATE.read_text(encoding="utf-8")
+    assert ("#settings .panel-row > label:first-child + .radio-group,\n"
+            "    #settings .panel-row > label:first-child + .field-prose { flex: 1 1 18rem; min-width: 0; }") in tpl, (
+        "every Settings control group after a leading label wraps inside the control column")
+    assert "#youtube-key-row > .radio-group" not in tpl, "the key row's one-off rule is folded into the general one"
+    phone = tpl[tpl.index("@media (max-width: 620px) {"):]
+    phone = phone[:phone.index("\n    }\n")]
+    assert ("#settings .panel-row > label:first-child,\n"
+            "      #output .panel-row > label:first-child { flex: 1 1 auto; }") in phone, (
+        "on a phone the label still takes its own line, so the controls stack under it")
+    assert ("@media (min-width: 960px) { body:has(#pview-jukebox.active) .toast "
+            "{ bottom: calc(60px + env(safe-area-inset-bottom, 0px)); } }") in tpl, (
+        "where the gear shows on wide screens, the toast sits above it")
+    assert ("@media (max-width: 959px) { body:has(#pview-jukebox.active #search-view.active) .toast "
+            "{ bottom: calc(60px + env(safe-area-inset-bottom, 0px)); } }") in tpl, (
+        "and where it shows on narrow screens")
 
 
 def test_rig_review_youtube_states_reuse_the_card_controls():
@@ -5470,7 +6318,64 @@ def test_rig_review_youtube_states_reuse_the_card_controls():
     assert "Removed from YouTube" in row and "Made private on YouTube" in row and "Not in library" in row
     parsed = sec[sec.index("function _plLoadParsed(p)"):]
     parsed = parsed[:parsed.index("\n  }\n")]
-    assert "if (replacing && youtubeId) _config.toast(`Updated “${p.name}”`);" in parsed
+    assert "if (replacing && youtubeId) _plToast(`Updated “${p.name}”`);" in parsed
     shared = (ROOT / "static" / "shared.js").read_text(encoding="utf-8")
     assert "if (pop.getBoundingClientRect().left < 8) {" in shared, (
         "a picker panel wider than the space beside its trigger is pinned 8px from the left edge")
+
+
+def test_playlist_third_rig_review_held_link_focus_and_states():
+    """Rig review 2026-12-27 (guest, host and visual-unity reviewers): a link
+    typed while a read runs survives that read's re-render, a chooser pick does
+    not scroll the list, the filter pill reports its state, nothing reads as a
+    refusal after a finished Add all, the summary's programmatic focus shows no
+    ring to a touch user, and hiding the tab says why."""
+    browse = BROWSE_JS.read_text(encoding="utf-8")
+    sec = _playlist_section(browse)
+    # The held link lives in module state, because the success path re-renders
+    # the card; the rebuilt card opens with it in the field.
+    assert "let _plHeldLink = '';" in sec
+    link = _pl_fn_body(sec, "async function _plLoadLink(link, card, fromField)")
+    held = link.index("_plHeldLink = current && typed !== link.trim() ? typed : '';")
+    assert held < link.index("_plLoadParsed(Object.assign(body.playlists[0], { intent }));"), (
+        "the field is read before the render throws the card away")
+    card = _pl_fn_body(sec, "function _plIntakeCard(open)")
+    held = card[card.index("if (_plHeldLink) {"):]
+    assert "field.value = _plHeldLink;" in held and "card.hidden = false;" in held and "_plHeldLink = '';" in held, (
+        "the rebuilt field takes the held link, and the field owns it from then on")
+    # A chooser pick refocuses its row without scrolling the list.
+    chooser = _pl_fn_body(sec, "function _plPaintChooser(card, focusIndex)")
+    pick = chooser[chooser.index("if (focusIndex != null) {"):]
+    assert "f.focus({ preventScroll: true })" in pick
+    # The filter pill is a toggle: pressed while rows are hidden.
+    paint = _pl_fn_body(sec, "function _plPaintFilter()")
+    assert "pill.setAttribute('aria-pressed', _plOnly ? 'true' : 'false');" in paint
+    # The skip note shows only while something is left to add.
+    bulk = _pl_fn_body(sec, "function _playlistRedecorateBulk()")
+    assert "if (!_plAddAllBusy && pending.length > 0 && pending.length < listed.length) {" in bulk
+    # Landscape phone: one compact header line; the cut line moves to the tooltip.
+    body = _pl_fn_body(sec, "async function renderPlaylistTab()")
+    assert "summary.title = cutEl ? cutEl.textContent : '';" in body
+    assert "btn.title = note.textContent;" in bulk, "the skip note, hidden on a landscape phone, stays on the button"
+    rail = RAIL_CSS.read_text(encoding="utf-8")
+    land = re.search(r"@media \(orientation: landscape\) and \(max-height: 500px\)\s*\{(.*?)\n\}", rail, re.S).group(1)
+    assert ".pl-sticky:not([hidden]) { display: flex; flex-wrap: nowrap; align-items: center; }" in land
+    assert ".pl-sticky .pl-summary .pl-cut { display: none; }" in land
+    assert "text-overflow: ellipsis" in land and "min-height" in land
+    assert not re.search(r"\.jp-pill[^{]*\{[^}]*height", land), "the shared 40px targets are left as they are"
+    # Programmatic focus on the summary shows no ring; a keyboard user keeps one.
+    assert ".pl-summary:focus:not(:focus-visible) { outline: none; }" in rail
+    # The host turning the tab off is explained once, in the server's words.
+    server = (ROOT / "app/api/playlist.py").read_text(encoding="utf-8")
+    words = re.search(r'HIDDEN_MESSAGE = "([^"]+)"', server).group(1)
+    assert f"const _PL_TAB_OFF = '{words}';" in sec
+    hidden = _pl_fn_body(browse, "function _plOnTabHidden()")
+    assert "_plHeldLink = '';" in hidden
+    assert "_plRendered && tab && tab.classList.contains('active')" in hidden and "_plAnnounceTabOff()" in hidden, (
+        "only a guest on the Playlist tab is told, never on the first page load")
+    announce = _pl_fn_body(browse, "function _plAnnounceTabOff(text)")
+    assert "_plToast(text || _PL_TAB_OFF, { urgent: true });" in announce and "_plOffAnnounced = true;" in announce
+    refusal = "if (status === 403 && d && d.category === 'playlist_hidden') { _plAnnounceTabOff(d.message); _plHiddenByServer(); return; }"
+    assert sec.count(refusal) == 2, "a stale page's refused read and upload both say why"
+    vis = _pl_fn_body(browse, "function _applyTabVisibility()")
+    assert "if (facet === 'playlist') _plOffAnnounced = false;" in vis, "the tab coming back re-arms the message"

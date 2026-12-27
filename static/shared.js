@@ -418,6 +418,14 @@ function mountAppearance(opts) {
         defaults.guest_bulk_add = ev.guest_bulk_add;
       _apply();
     },
+    // Guest WS entry for guest_facets_changed: the host changed which Browse
+    // tabs guests see. The cache is updated first because every appearance
+    // repaint hands it to setGuestVisibility; updating only the browse module
+    // would let the host's next unrelated appearance save bring a hidden tab back.
+    onFacetsChanged: (facets) => {
+      if (facets && typeof facets === 'object') defaults.browse_facets = facets;
+      _apply();
+    },
     // WS reconnect: a broadcast may have been missed while disconnected.
     onReconnect: _fetchDefaults,
   };
@@ -550,7 +558,9 @@ function _ensureSortControlStyles() {
   style.id = 'jp-sortctl-styles';
   style.textContent = `
     .jp-sortctl-wrap{position:relative;display:inline-block}
+    /* 40px tall: the tap height of .jp-pill, for every sort and picker trigger. */
     .jp-sortctl-trigger{display:inline-flex;align-items:center;gap:.4rem;font-size:.78rem;
+      min-height:40px;box-sizing:border-box;
       padding:.3rem .55rem;background:var(--surface2);border:1px solid var(--border);
       color:var(--text);border-radius:6px;cursor:pointer;line-height:1.2}
     .jp-sortctl-trigger:focus-visible{outline:2px solid var(--accent-ui);outline-offset:1px}
@@ -568,10 +578,11 @@ function _ensureSortControlStyles() {
       padding:.5rem .55rem;font-size:.82rem;color:var(--text);border-radius:7px;cursor:pointer;
       white-space:nowrap;min-height:44px;box-sizing:border-box}
     .jp-sortctl-item.jp-sortctl-wrap-labels span:first-child{white-space:normal;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
-    .jp-sortctl-act{position:relative;flex-shrink:0;width:28px;height:28px;padding:0;margin-left:6px;
-      display:inline-flex;align-items:center;justify-content:center;font-size:.75rem;line-height:1;
+    /* A 40px target; the negative block margins cancel the option's padding
+       so the 44px option row does not grow around it. */
+    .jp-sortctl-act{flex-shrink:0;width:40px;height:40px;box-sizing:border-box;padding:0;margin:-.5rem 0 -.5rem 6px;
+      display:inline-flex;align-items:center;justify-content:center;font-size:.8rem;line-height:1;
       background:transparent;border:1px solid var(--border);color:var(--muted);border-radius:50%;cursor:pointer}
-    .jp-sortctl-act::before{content:"";position:absolute;top:-8px;bottom:-8px;left:-8px;right:-8px}
     .jp-sortctl-act:hover,.jp-sortctl-act:focus-visible{color:var(--danger);border-color:var(--danger)}
     .jp-sortctl-act:focus-visible{outline:2px solid var(--danger);outline-offset:2px}
     .jp-sortctl-item:hover,.jp-sortctl-item.jp-active{background:var(--surface2)}

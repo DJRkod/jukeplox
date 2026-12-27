@@ -4256,8 +4256,12 @@ def test_set_tags_absurd_payload_422(client, mock_state):
 def test_settings_persists_visibility_and_facet_flags(client, mock_state):
     """The guest-visibility and Browse-facet bool flags (ten, with the Radio
     and Playlist tabs) persist as '1'/'0' via set_setting."""
+    # The facet write reads the facets before and after, to tell guests of a
+    # change, so the read is stubbed as well.
     with patch("app.database.set_setting", AsyncMock()) as ss, \
-         patch("app.events.bus.manager.broadcast_to_all", AsyncMock()):
+         patch("app.database.get_setting", AsyncMock(return_value=None)), \
+         patch("app.events.bus.manager.broadcast_to_all", AsyncMock()), \
+         patch("app.events.bus.manager.broadcast_to_guests", AsyncMock()):
         resp = client.post("/admin/settings", json={
             "ratings_visible_to_guests": True,
             "tags_visible_to_guests": False,
@@ -5771,6 +5775,61 @@ async def test_admitted_key_does_not_broadcast_to_guests(
     )
 
 
+# ── Live facet hide: guest_facets_changed ────────────────────────────────────
+# A facet change reaches open guest pages on its own light event, carrying the
+# same browse_facets dict /api/appearance serves. It is not the appearance
+# repaint, so the facet keys stay commit-on-change (rule 3 above still holds).
+
+def _settings_store(initial: dict):
+    """get_setting / set_setting over one dict, so the handler reads back what
+    it wrote."""
+    store = dict(initial)
+
+    async def get_setting(key):
+        return store.get(key)
+
+    async def set_setting(key, value):
+        store[key] = value
+
+    return (patch("app.database.get_setting", AsyncMock(side_effect=get_setting)),
+            patch("app.database.set_setting", AsyncMock(side_effect=set_setting)))
+
+
+def _sent_guest_facet_events(guests_mock):
+    return [c.args[0] for c in guests_mock.call_args_list
+            if c.args and getattr(c.args[0], "type", None) == "guest_facets_changed"]
+
+
+async def test_unticking_playlist_tells_guests_once(client, mock_state):
+    get_p, set_p = _settings_store({"facet_playlist": "1"})
+    with get_p, set_p, \
+         patch("app.events.bus.manager.broadcast_to_all", AsyncMock()) as bcast, \
+         patch("app.events.bus.manager.broadcast_to_guests", AsyncMock()) as guests:
+        assert client.post("/admin/settings",
+                           json={"facet_playlist": False}).status_code == 200
+    [ev] = _sent_guest_facet_events(guests)
+    payload = ev.to_json()
+    assert payload["type"] == "guest_facets_changed"
+    assert payload["browse_facets"]["playlist"] is False
+    assert payload["browse_facets"]["genre"] is True, "the whole dict rides, not one key"
+    sent_all = [type(c.args[0]).__name__ for c in bcast.call_args_list if c.args]
+    assert "GuestFacetsChangedEvent" not in sent_all, "admin sockets do not need it"
+
+
+async def test_saving_without_a_facet_change_tells_guests_nothing(client, mock_state):
+    """A save that re-sends the current facet value, or touches only other
+    keys, sends no facet event."""
+    get_p, set_p = _settings_store({"facet_playlist": "0"})
+    with get_p, set_p, \
+         patch("app.events.bus.manager.broadcast_to_all", AsyncMock()), \
+         patch("app.events.bus.manager.broadcast_to_guests", AsyncMock()) as guests:
+        assert client.post("/admin/settings",
+                           json={"facet_playlist": False}).status_code == 200
+        assert client.post("/admin/settings",
+                           json={"default_view": "list"}).status_code == 200
+    assert _sent_guest_facet_events(guests) == []
+
+
 @pytest.mark.parametrize(
     "key,value",
     [
@@ -6119,7 +6178,7 @@ async def test_plex_rescan_clears_the_pending_rebuild_flag_before_the_crawl(clie
     delete_setting.assert_awaited_once_with(plex_health.PENDING_KEY)
 
 
-# ── YouTube Data API key (own save, never served) ─────────────────────────────────
+# ── YouTube Data API key (its own route, never served) ────────────────────────────
 
 YT_KEY = "AIzaFAKE-admin-test-key-0001"
 

@@ -581,11 +581,12 @@
 
 /* ── Shared pill button (2026-12-24 unity review) ───────────────────────────
    One recipe for the small round actions that sit beside a list or in a toast:
-   the Playlist tab's Load / Add N/M tracks / Retry and the page toast's Undo
-   (the queue's .np-nudge is the same look). .jp-pill-accent marks the one
-   primary action in a group. */
+   the Playlist tab's Load / Add N/M tracks / Retry, the page toast's Undo and
+   the Now pane's idle "Find something to play" nudge. 40px tall so every one
+   is a comfortable tap. .jp-pill-accent marks the one primary action in a
+   group. */
 .jp-pill {
-  display: inline-flex; align-items: center; gap: .3rem; min-height: 36px; padding: .3rem .9rem;
+  display: inline-flex; align-items: center; gap: .3rem; min-height: 40px; padding: .3rem .9rem;
   border: 1px solid var(--border); border-radius: 999px; cursor: pointer; white-space: nowrap;
   background: var(--surface2); color: var(--accent-ui, var(--accent));
   font: inherit; font-size: .8rem; font-weight: 600; line-height: 1;
@@ -600,6 +601,36 @@
 .jp-pill:disabled { opacity: .5; cursor: default; background: var(--surface2); color: var(--accent-ui, var(--accent)); }
 .show-more-btn:hover { background: var(--accent-dim); transform: translateY(-1px); box-shadow: 0 2px 10px var(--accent-dim); }
 .show-more-btn:focus-visible { outline: 2px solid var(--accent-ui, var(--accent)); outline-offset: 2px; }
+
+/* ── Shared text field ──────────────────────────────────────────────────────
+   One field recipe for both pages' search boxes (#search-input carries the
+   class) and the Playlist tab's paste field. 40px tall, level with .jp-pill;
+   16px text so iOS Safari does not zoom the page on focus. Width and the room
+   for a clear button stay with each field's own layout rule. */
+.jp-field {
+  box-sizing: border-box; min-height: 40px; padding: .5rem .9rem;
+  border: 1px solid var(--border); border-radius: 8px;
+  background: var(--surface2); color: var(--text); font-size: 1rem;
+}
+.jp-field:focus { outline: none; border-color: var(--accent-ui, var(--accent)); }
+
+/* ── Full-width action ──────────────────────────────────────────────────────
+   The shape of the page's full-width actions (the Now pane's Surprise Me dock
+   and Lyrics button: radius 10, 1px border, bold, centred), for a full-width
+   action outside those panes. The fill here is theirs; a primary action keeps
+   its own solid fill on top of the shape, as .pl-file-btn does. */
+.jp-action-wide {
+  display: flex; align-items: center; justify-content: center; gap: .4rem;
+  box-sizing: border-box; width: 100%; min-height: 40px; padding: .6rem 1rem;
+  border: 1px solid var(--border); border-radius: 10px; cursor: pointer;
+  background: var(--accent-dim); color: var(--accent-ui, var(--accent));
+  font: inherit; font-size: .9rem; font-weight: 700; line-height: 1; text-align: center;
+}
+
+/* A disclosure inside a card: Setup's YouTube key steps and "Configure
+   server…", and the Playlist tab's "How do I get an export?". */
+.settings-disclosure { margin-top: .4rem; }
+.settings-disclosure > summary { cursor: pointer; font-size: .8rem; color: var(--muted); }
 
 /* ── Browse surface (Option B — 2026-06-19 admin/user gradient unification) ──────
    The browse content area is a frosted, theme-tinted panel that lets the scheme
@@ -730,7 +761,7 @@
   width: 18px; height: 9px; border-radius: 2px; -webkit-clip-path: none; clip-path: none;
 }
 .trk-tags { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 5px; }
-.trk-tag { display: inline-flex; align-items: center; gap: .3rem; border: 1px solid var(--border); color: var(--muted); border-radius: 999px; padding: .1rem .5rem; font-size: .72rem; line-height: 1.3; }
+.trk-tag, .pl-pill { display: inline-flex; align-items: center; gap: .3rem; border: 1px solid var(--border); color: var(--muted); border-radius: 999px; padding: .1rem .5rem; font-size: .72rem; line-height: 1.3; }
 
 /* Clickable tag chips (2026-08-11 searchable-clickable-tags U5): drill to a
    tag's tracks. Guest = whole chip is the link (.trk-tag.trk-tag-link); admin =
@@ -775,12 +806,13 @@
    --elev-base (not var(--bg)) so scrolled results never bleed through it on the
    translucent / gradient schemes (Tubular Blue, Ladyland, Bloody Pink) — the
    same opaque-base treatment the sort popover uses. Both templates mount the
-   identical #search-bar > (.search-field + #search-filter-tabs) markup. */
-#search-bar {
+   identical #search-bar > (.search-field + #search-filter-tabs) markup.
+   The Playlist tab's header (.pl-sticky) docks the same way over its rows, so
+   it shares this rule rather than copying it. */
+.pl-sticky, #search-bar {
   position: sticky;
   top: 0;
   z-index: 5;
-  padding: .75rem .75rem .5rem;
   /* Opaque base + surface tint so scrolled results never bleed through the
      docked bar, and it still reads as the panel's surface tone on translucent /
      gradient schemes (mirrors the sort popover's opaque-base treatment). This
@@ -790,6 +822,7 @@
   background-image: linear-gradient(var(--surface), var(--surface));
   border-bottom: 1px solid var(--divider);
 }
+#search-bar { padding: .75rem .75rem .5rem; }
 #search-filter-tabs { display: flex; gap: .4rem; padding: .5rem 0 0; flex-wrap: wrap; }
 .filter-tab {
   padding: .28rem .75rem;
@@ -815,9 +848,7 @@
 .pl-picker .jp-sortctl-trigger { max-width: min(12rem, 100%); }
 .pl-picker .jp-sortctl-pop { min-width: min(calc(100vw - 24px), 20rem); }
 .pl-picker .jp-sortctl-label { display: block; max-width: 9.5rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-/* Opaque base under the --surface tint, as #search-bar and the sort popover do:
-   --surface is translucent on some schemes and rows would show through. */
-.pl-sticky { position: sticky; top: 0; z-index: 5; background-color: var(--elev-base, #16161b); background-image: linear-gradient(var(--surface), var(--surface)); border-bottom: 1px solid var(--divider); }
+/* The header docks with #search-bar's rule (Search section above). */
 .pl-sticky[hidden] { display: none; }
 .pl-progress { margin: .4rem .75rem .6rem; }
 .pl-progress .pl-progress-text { font-size: .82rem; color: var(--text); display: flex; justify-content: space-between; align-items: baseline; gap: .6rem; flex-wrap: wrap; }
@@ -841,46 +872,89 @@
 .pl-guide { font-size: .8rem; color: var(--muted); margin: 0 0 .6rem; line-height: 1.45; }
 .pl-lead { font-size: .85rem; color: var(--text); }
 .pl-lead-link { color: var(--accent-ui, var(--accent)); font-weight: 600; }
-.pl-how { margin-top: .6rem; }
-.pl-how summary { font-size: .8rem; color: var(--accent-ui, var(--accent)); cursor: pointer; }
+/* "How do I get an export?" is a .settings-disclosure; its summary is the
+   card's only small text target, so it gets a 40px tap height. */
+.pl-how > summary { box-sizing: border-box; min-height: 40px; padding: .6rem 0; }
 .pl-how p { margin: .45rem 0 0; }
 .pl-how b { color: var(--text); font-weight: 600; }
 .pl-retry { margin-left: .4rem; }
 .pl-file { display: block; }
 .pl-file input[type=file] { position: absolute; width: 1px; height: 1px; opacity: 0; overflow: hidden; }
-.pl-file-btn { display: block; text-align: center; padding: .6rem .9rem; border-radius: 8px; background: var(--accent-grad, var(--accent)); color: var(--on-accent); font-weight: 600; font-size: .85rem; cursor: pointer; }
+/* The card's primary action: .jp-action-wide's shape with the solid accent
+   fill, the way .jp-pill-accent marks the primary pill. */
+.pl-file-btn { background: var(--accent-grad, var(--accent)); color: var(--on-accent); border-color: transparent; }
 .pl-file input:focus-visible + .pl-file-btn { outline: 2px solid var(--accent-ui, var(--accent)); outline-offset: 2px; }
 .pl-msg { font-size: .8rem; color: var(--text); margin-top: .5rem; line-height: 1.4; }
-/* YouTube link field: the search box's field look; the Load button is .jp-pill. */
+/* YouTube link field: the field is .jp-field, the Load button .jp-pill. */
 .pl-link { margin-top: .6rem; }
 .pl-link[hidden] { display: none; }
 .pl-link .pl-guide { display: block; margin-bottom: .35rem; }
 .pl-link-row { display: flex; gap: .5rem; align-items: center; }
-/* The search boxes' geometry (padding, radius, border) on the card's own
-   surface; 16px text so iOS Safari does not zoom the page on focus. */
-.pl-link-input { flex: 1; min-width: 0; padding: .5rem .9rem; border-radius: 8px; border: 1px solid var(--border); background: var(--surface2); color: var(--text); font-size: 1rem; }
-.pl-link-input:focus { outline: none; border-color: var(--accent-ui, var(--accent)); }
+.pl-link-input { flex: 1; min-width: 0; }
 .pl-msg:empty { display: none; }
 .pl-msg.pl-msg-err { color: var(--danger); }
 .pl-msg:focus { outline: none; }   /* focus moved here only so the message is read out */
 .pl-chooser { margin-top: .6rem; display: flex; flex-direction: column; gap: .35rem; }
 .pl-chooser[hidden] { display: none; }
 .pl-chooser-title { font-size: .8rem; color: var(--muted); }
-.pl-choice { display: flex; justify-content: space-between; align-items: center; gap: .6rem; padding: .55rem .75rem; border-radius: 8px; border: 1px solid var(--border); background: var(--surface2); color: var(--text); font-size: .85rem; cursor: pointer; text-align: left; }
-.pl-choice small { color: var(--muted); }
-.pl-cancel { align-self: flex-start; background: none; border: none; color: var(--muted); font-size: .8rem; cursor: pointer; padding: .3rem 0; }
+/* The list scrolls inside a bounded height rather than pushing the page. */
+.pl-choices { display: flex; flex-direction: column; gap: .35rem; max-height: min(45vh, 20rem); overflow-y: auto; overscroll-behavior: contain; }
+/* Rows take the shared option row's height and font (.jp-sortctl-item):
+   44px, the page font at .82rem. A loaded entry wears its selected look. */
+.pl-choice { display: flex; justify-content: space-between; align-items: center; gap: .6rem; flex-shrink: 0; min-height: 44px; box-sizing: border-box; padding: .5rem .55rem; border-radius: 7px; border: none; background: var(--surface2); color: var(--text); font: inherit; font-size: .82rem; line-height: 1.2; cursor: pointer; text-align: left; }
+.pl-choice small { color: var(--muted); flex-shrink: 0; }
+.pl-choice.pl-choice-loaded { background: var(--accent-dim); color: var(--accent-ui, var(--accent)); font-weight: 600; }
+.pl-cancel { align-self: flex-start; }
 .pl-summary { min-height: 2.6rem; display: flex; align-items: center; justify-content: space-between; gap: .6rem; padding: .5rem .75rem .3rem; font-size: .8rem; color: var(--muted); }
+.pl-summary[hidden] { display: none; }
 .pl-summary b { color: var(--text); font-weight: 600; }
+/* Focus lands on the strip only to keep keyboard focus off the page during an
+   Add all; a tap shows no ring, a keyboard user keeps one. */
+.pl-summary:focus:not(:focus-visible) { outline: none; }
 .pl-summary .pl-cut { display: block; font-size: .72rem; }
 .pl-bulk-slot .jp-pill { min-width: 9.5rem; justify-content: center; }
-/* The probable marker shares .trk-tag's geometry (size, padding, radius); only the colour is its own. */
-.pl-pill { display: inline-block; vertical-align: middle; margin: 0 0 .15rem .45rem; border: 1px solid var(--accent-ui, var(--accent)); color: var(--accent-ui, var(--accent)); border-radius: 999px; font-size: .72rem; line-height: 1.3; padding: .1rem .5rem; font-weight: 600; }
+/* The "Only in library" pill sits beside the bulk pill, both after the count;
+   on a narrow phone the pills wrap under it. The filter is a class on the rows
+   host, so a thousand rows collapse with no per-row work; Plex-held rows count
+   as unplayable only while the lock is on, as Add all counts them. */
+.pl-summary { flex-wrap: wrap; }
+.pl-filter-slot { margin-left: auto; }
+.pl-filter-slot:empty { display: none; }
+.pl-rows.pl-only-lib .pl-unavailable { display: none; }
+body[data-source-lock="plex"] .pl-rows.pl-only-lib .no-plex-hold { display: none; }
+/* The probable marker is a .trk-tag (it sits in that rule's selector list);
+   only its state colour and its place after the title are its own. */
+.pl-pill { vertical-align: middle; margin: 0 0 .15rem .45rem; border-color: var(--accent-ui, var(--accent)); color: var(--accent-ui, var(--accent)); font-weight: 600; }
 .pl-from { font-size: .72rem; color: var(--muted); font-style: italic; white-space: normal; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
-.list-item.track-row.pl-unavailable { cursor: default; }
-.list-item.track-row.pl-unavailable:hover, .admin-shell .list-item.track-row.pl-unavailable:hover { background: transparent; }
+.list-item.track-row.pl-unavailable:not(.pl-miss) { cursor: default; }
+.list-item.track-row.pl-unavailable:not(.pl-miss):hover, .admin-shell .list-item.track-row.pl-unavailable:not(.pl-miss):hover { background: transparent; }
+/* A "Not in library" row is a button that searches for it. Zero-specificity
+   resets drop the button chrome, so the page's own .list-item rules (padding,
+   divider, pointer, hover) still apply and it reads as a tappable row. */
+:where(button.pl-miss) { width: 100%; min-height: 44px; margin: 0; border: 0; background: none; color: inherit; font: inherit; text-align: left; }
 .pl-unavailable .list-title { color: var(--muted); }
 .pl-unavailable .list-sub { opacity: .7; }
 .pl-na { flex-shrink: 0; align-self: center; min-width: 44px; text-align: right; font-size: .7rem; color: var(--muted); padding: 0 .35rem; white-space: nowrap; }
+/* A landscape phone has little height: the docked header is one line, about
+   one control tall, so more than three rows show under it. The picker row and
+   the summary sit side by side and never wrap: the "Playlist:" label goes (the
+   trigger's own name says it), the trigger and the count shorten with an
+   ellipsis, the pills lose some side padding, and the cut line and the skip
+   note go (their text stays on the strip's and the button's tooltips). The
+   controls keep their full tap height, and the header stays docked (the
+   shared docked-bar rule is untouched). */
+@media (orientation: landscape) and (max-height: 500px) {
+  .pl-sticky:not([hidden]) { display: flex; flex-wrap: nowrap; align-items: center; }
+  /* createSortControl writes the row's padding inline; only !important trims it. */
+  .pl-sticky > .pl-picker { flex: 0 1 auto; min-width: 0; padding-top: .25rem !important; padding-bottom: .25rem !important; }
+  .pl-sticky > .pl-picker > span:first-child { display: none; }
+  .pl-sticky > .pl-picker .jp-sortctl-wrap { flex: 0 1 auto; }
+  .pl-sticky > .pl-summary { flex: 1 1 auto; min-width: 0; min-height: 0; flex-wrap: nowrap; padding: .25rem .75rem .25rem 0; }
+  .pl-sticky .pl-count { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .pl-sticky .pl-summary .pl-cut { display: none; }
+  .pl-sticky .jp-pill { padding-left: .6rem; padding-right: .6rem; }
+  .pl-sticky .pl-bulk-slot .jp-pill { min-width: 0; }
+}
 
 /* Keyboard reach for shared track rows: the visually hidden Queue button is
    the focus target (this rule is its only hiding, so no injected class is

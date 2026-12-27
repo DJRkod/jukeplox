@@ -48,11 +48,12 @@ class YouTubeReadError(Exception):
 # A youtube.com or youtu.be address anywhere in the text. The host is checked
 # again after parsing, so a look-alike domain never passes.
 _URL_IN_TEXT = re.compile(
-    r"(?<![\w.-])(?:https?://)?(?:[a-z0-9-]+\.)*(?:youtube\.com|youtu\.be)/[^\s<>\"']*",
+    r"(?<![\w.-])(?:https?://)?(?:[a-z0-9-]+\.)*(?:youtube\.com|youtu\.be)/[^\s<>\"'\u201c\u201d\u2018\u2019]*",
     re.I,
 )
 _IDENT = re.compile(r"^[A-Za-z0-9_-]{2,}$")
-_TRAILING_PUNCT = ".,;:!?)]}'\""
+_TRAILING_PUNCT = ".,;:!?)]}'\"\u201d\u2019"
+_BROWSE_PLAYLIST_PREFIX = "/browse/VL"
 _PERSONAL = {"WL", "HL", "LL", "LM", "RDMM"}
 _CURATED_MIX_PREFIX = "RDCLAK5uy_"
 
@@ -77,9 +78,13 @@ def extract_playlist_id(text: str | None) -> str:
         if not _allowed_host(parts.hostname or ""):
             continue
         values = parse_qs(parts.query).get("list")
-        if not values:
+        if values:
+            ident = values[0].strip().rstrip(_TRAILING_PUNCT)
+        elif parts.path.startswith(_BROWSE_PLAYLIST_PREFIX):
+            # YouTube Music's own playlist page: /browse/VL<playlist id>.
+            ident = parts.path[len(_BROWSE_PLAYLIST_PREFIX):].rstrip(_TRAILING_PUNCT)
+        else:
             continue
-        ident = values[0].strip().rstrip(_TRAILING_PUNCT)
         if not _IDENT.match(ident):
             continue
         if ident in _PERSONAL or (ident.startswith("RD") and not ident.startswith(_CURATED_MIX_PREFIX)):

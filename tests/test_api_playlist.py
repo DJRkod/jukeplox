@@ -50,6 +50,34 @@ def test_import_parses_each_fixture_at_the_public_url(client, fixture):
     assert body["truncated"] is False
 
 
+def test_import_zip_through_the_public_url_returns_each_playlist(client):
+    import zipfile
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        for stem, title in (("grunge_night", "Neon Ferry"), ("road_trip", "Low Tide")):
+            zf.writestr(f"{stem}.csv", f"Track Name,Artist Name(s)\n{title},Ostra Vale\n")
+    resp = _upload(client, "export_all.zip", buf.getvalue(), "application/zip")
+    assert resp.status_code == 200, resp.text
+    assert [p["name"] for p in resp.json()["playlists"]] == ["Grunge night", "Road trip"]
+
+
+@pytest.mark.parametrize("filename,expected", [
+    ("late_set.csv", "Late set"),
+    ("Mixed_Case_Name.csv", "Mixed_Case_Name"),
+    ("My playlist.csv", "My playlist"),
+])
+def test_import_prettifies_only_underscore_stems(client, filename, expected):
+    resp = _upload(client, filename, (FIXTURES / "watsonbox.csv").read_bytes())
+    assert resp.json()["playlists"][0]["name"] == expected
+
+
+def test_import_marks_an_episode_only_playlist_unavailable(client):
+    data = b"Track URI,Track Name,Artist Name(s)\nspotify:episode:abc123,Tidal Notes 12,Harbour Radio\n"
+    resp = _upload(client, "pods.csv", data)
+    assert resp.status_code == 200, resp.text
+    assert all(e["unavailable"] for e in resp.json()["playlists"][0]["entries"])
+
+
 def test_import_names_a_csv_after_the_file(client):
     """A CSV carries no playlist name, so the uploaded file's name stands in."""
     resp = _upload(client, "Friday Night Drive.csv", (FIXTURES / "watsonbox.csv").read_bytes())
@@ -73,6 +101,15 @@ def test_import_unreadable_file_is_400_naming_both_accepted_shapes(client):
     detail = resp.json()["detail"]
     assert detail["category"] == "unreadable"
     assert "CSV" in detail["message"] and "JSON" in detail["message"]
+
+
+def test_import_of_only_podcast_episodes_is_400_saying_why(client):
+    doc = b'{"playlists": [{"name": "Harbour Radio Picks", "items": [{"episode": {"episodeName": "Tidal Notes 12"}}]}]}'
+    resp = _upload(client, "Podcasts.json", doc)
+    assert resp.status_code == 400
+    detail = resp.json()["detail"]
+    assert detail["category"] == "empty"
+    assert "only podcast episodes" in detail["message"]
 
 
 def test_import_file_over_the_cap_is_413_before_parsing(client):

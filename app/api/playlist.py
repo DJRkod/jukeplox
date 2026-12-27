@@ -18,6 +18,10 @@ endpoints:
   tab opens or a playlist is selected, so availability reflects the library
   as it is now, not as it was when the playlist was loaded.
 
+While the host has hidden the Playlist tab, the upload and link routes refuse
+a guest with a 403 ``playlist_hidden``. An admin session passes, because the
+host's own tab uses these routes. Matching stays open: it costs no quota.
+
 The server keeps no playlist state. This module makes no outbound request
 itself: the one outside read, a YouTube playlist through the official Data
 API with the host's key, is delegated to ``app.youtube``. A Spotify link is
@@ -29,14 +33,15 @@ from __future__ import annotations
 import asyncio
 import pathlib
 
-from fastapi import APIRouter, File, HTTPException, UploadFile
+from fastapi import APIRouter, File, HTTPException, Request, UploadFile
 from pydantic import BaseModel, Field, field_validator
 
 from app import database, state
+from app.api.guest import _playlist_hidden_from
 from app.playlist.match import match_entries
 from app.playlist.parse import (
     DEFAULT_CSV_NAME, MAX_ARTISTS, MAX_BYTES, MAX_ENTRIES, MAX_STRING, TOO_LARGE_MESSAGE,
-    PlaylistParseError, parse_export,
+    PlaylistParseError, parse_export, prettify_name,
 )
 from app.youtube.client import read_playlist
 from app.youtube.links import YouTubeReadError, extract_playlist_id
@@ -48,8 +53,17 @@ def _error(status: int, category: str, message: str) -> HTTPException:
     return HTTPException(status_code=status, detail={"category": category, "message": message})
 
 
+HIDDEN_MESSAGE = "The host has turned off the Playlist tab."
+
+
+async def _refuse_if_hidden(request: Request) -> None:
+    if await _playlist_hidden_from(request):
+        raise _error(403, "playlist_hidden", HIDDEN_MESSAGE)
+
+
 @router.post("/api/playlist/import")
-async def import_playlist(file: UploadFile = File(...)):
+async def import_playlist(request: Request, file: UploadFile = File(...)):
+    await _refuse_if_hidden(request)
     data = await file.read(MAX_BYTES + 1)
     if len(data) > MAX_BYTES:
         raise _error(413, "too_large", TOO_LARGE_MESSAGE)
@@ -58,7 +72,7 @@ async def import_playlist(file: UploadFile = File(...)):
     except PlaylistParseError as e:
         raise _error(400, e.category, e.message)
 
-    stem = pathlib.Path(file.filename or "").stem.strip()[:MAX_STRING]
+    stem = prettify_name(pathlib.Path(file.filename or "").stem.strip())[:MAX_STRING]
     out = []
     for p in playlists:
         name = p.name
@@ -86,7 +100,8 @@ class YouTubeLinkRequest(BaseModel):
 
 
 @router.post("/api/playlist/youtube")
-async def youtube_playlist(body: YouTubeLinkRequest):
+async def youtube_playlist(body: YouTubeLinkRequest, request: Request):
+    await _refuse_if_hidden(request)
     try:
         playlist_id = extract_playlist_id(body.url)
         key = await database.get_youtube_api_key()

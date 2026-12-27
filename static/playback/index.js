@@ -124,7 +124,7 @@ window.mountPlayback = function mountPlayback(config) {
           <div class="np-lyrics-body"></div>
         </div>
       </div>
-      <button type="button" class="np-nudge" hidden>Find something to play</button>`;
+      <button type="button" class="np-nudge jp-pill" hidden>Find something to play</button>`;
   }
 
   if (progressRoot) {
@@ -883,10 +883,13 @@ window.mountPlayback = function mountPlayback(config) {
   // ── queue (vertical list) ─────────────────────────────────────────────
 
   // Shared remove renderer (unify-queue-remove U2). Both pages supply a
-  // removePlan(items) → { singles:[{idx, remove}], albums:[{idxs, remove,
-  // rowRemovers?}] }. We render a ✕ chip on each single row and one full-height
-  // bar over each album run (plus an optional per-row ✕ when rowRemovers is
-  // given), wiring each control's click to the plan's page-specific remove().
+  // removePlan(items, { queueTotal }) → { singles:[{idx, remove}], albums:[{idxs,
+  // remove, rowRemovers?, label?}] }. We render a ✕ chip on each single row and
+  // one full-height bar over each group run (plus an optional per-row ✕ when
+  // rowRemovers is given), wiring each control's click to the plan's
+  // page-specific remove(). A group names itself through `label` (a playlist
+  // batch); without one it is an album. queueTotal is the full upcoming length,
+  // so a plan can tell a row beyond a truncated guest window from one that left.
   // The plan owns ownership, grouping, the API call and the toast; this owns
   // the DOM + the (shared) CSS classes. `rows` is a static snapshot so moving
   // album rows into groups left-to-right keeps later indices valid.
@@ -904,15 +907,15 @@ window.mountPlayback = function mountPlayback(config) {
     btn.addEventListener('click', (e) => { e.stopPropagation(); onClick(); });
     return btn;
   }
-  function _renderRemovePlan(root, items, planFn) {
-    const plan = planFn(items);
+  function _renderRemovePlan(root, items, planFn, queueTotal) {
+    const plan = planFn(items, { queueTotal });
     if (!plan) return;
     const rows = Array.from(root.children);
     (plan.singles || []).forEach(({ idx, remove }) => {
       const row = rows[idx];
       if (row && remove) _ensureActions(row).appendChild(_removeChip('Remove from queue', remove));
     });
-    (plan.albums || []).forEach(({ idxs, remove, rowRemovers }) => {
+    (plan.albums || []).forEach(({ idxs, remove, rowRemovers, label }) => {
       const runRows = (idxs || []).map((i) => rows[i]).filter(Boolean);
       if (!runRows.length) return;
       const group = document.createElement('div');
@@ -929,7 +932,7 @@ window.mountPlayback = function mountPlayback(config) {
         const bar = document.createElement('button');
         bar.type = 'button';
         bar.className = 'album-remove';
-        bar.setAttribute('aria-label', 'Remove the whole album');
+        bar.setAttribute('aria-label', label || 'Remove the whole album');
         bar.textContent = '✕';
         bar.addEventListener('click', (e) => { e.stopPropagation(); remove(); });
         group.appendChild(bar);
@@ -937,7 +940,7 @@ window.mountPlayback = function mountPlayback(config) {
     });
   }
 
-  function applyQueue(queue, history) {
+  function applyQueue(queue, history, queueTotal) {
     _queueLen = (queue || []).length;   // gate the idle nudge: empty queue only
     _updateNudge();
     // Radio queue-paused reassurance rides the queue length (DL-003): keep the
@@ -991,7 +994,7 @@ window.mountPlayback = function mountPlayback(config) {
         // removePlan(items) → {singles, albums}; the module renders the ✕ chip
         // + full-height album bar identically. Ownership/grouping/remove-action
         // live in the per-page plan; rendering + CSS live here.
-        if (q.removePlan) _renderRemovePlan(queueRoot, items, q.removePlan);
+        if (q.removePlan) _renderRemovePlan(queueRoot, items, q.removePlan, queueTotal);
       }
     }
     if (historyRoot) {

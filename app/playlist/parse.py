@@ -5,6 +5,7 @@ Accepted shapes:
 * an Exportify-style CSV (watsonbox's comma-joined artists with ``\\,``
   escapes and ``Track Duration (ms)``, or pavelkomarov's semicolon-joined
   artists and ``Duration (ms)``), comma, semicolon or tab delimited;
+* a zip of such CSVs (Exportify's "Export All"), one playlist per CSV;
 * the JSON from Spotify's own data download, either the
   ``{"playlists": [...]}`` wrapper or a single playlist object, from both
   the older generation (no ``trackUri`` / ``addedDate``) and the newer one.
@@ -27,13 +28,24 @@ import io
 import json
 import math
 import re
+import zipfile
+import zlib
 from dataclasses import dataclass, field
+from pathlib import PurePosixPath
 
 MAX_BYTES = 2 * 1024 * 1024
 MAX_ENTRIES = 1000
 MAX_STRING = 512
 # Credited artists kept per entry; the match route accepts the same count.
 MAX_ARTISTS = 20
+# A zip may hold this many CSVs, each up to MAX_BYTES once decompressed and
+# ZIP_TOTAL_FACTOR * MAX_BYTES together; past any of them it is refused.
+MAX_ZIP_MEMBERS = 100
+ZIP_TOTAL_FACTOR = 4
+# Entries across every playlist in one zip, about what a full 2 MiB JSON
+# upload can hold, so one archive never returns a far larger answer.
+MAX_ZIP_ENTRIES = 50 * MAX_ENTRIES
+_ZIP_SIGNATURE = b"PK\x03\x04"
 
 DEFAULT_CSV_NAME = "Imported playlist"
 
@@ -44,10 +56,17 @@ UNREADABLE_MESSAGE = (
 )
 EMPTY_MESSAGE = (
     "This file holds no track with both a title and an artist. Use an "
-    "Exportify-style CSV, or the playlist JSON from Spotify's data-download "
-    "JSON."
+    "Exportify-style CSV, or the playlist JSON from Spotify's data download."
+)
+PODCAST_MESSAGE = (
+    "This file holds only podcast episodes, which Jukeplox can't play."
 )
 TOO_LARGE_MESSAGE = "This file is larger than the 2 MiB limit for a playlist export."
+ZIP_TOO_LARGE_MESSAGE = (
+    "This zip holds more than Jukeplox reads at once (100 playlists, 8 MiB "
+    "unpacked, 50,000 tracks in all). Export the playlists you want one at a "
+    "time instead."
+)
 
 
 class PlaylistParseError(Exception):
@@ -165,8 +184,24 @@ def _split_artists(raw: str | None, mode: str = SPLIT_GUESS) -> tuple[str | None
     return ", ".join(artists)[:MAX_STRING], artists
 
 
+_LOWER_UNDERSCORE_NAME = re.compile(r"[a-z0-9]+(?:_[a-z0-9]+)+")
+
+
+def prettify_name(name: str) -> str:
+    """"grunge_night" becomes "Grunge night". Only a name made of lowercase
+    words joined by underscores changes; a name someone typed is left alone."""
+    if _LOWER_UNDERSCORE_NAME.fullmatch(name):
+        spaced = name.replace("_", " ")
+        return spaced[:1].upper() + spaced[1:]
+    return name
+
+
+def _is_episode_uri(raw) -> bool:
+    return isinstance(raw, str) and raw.strip().lower().startswith("spotify:episode:")
+
+
 def _make_entry(title, artist, album=None, duration_ms=None, isrc=None,
-                split_mode: str = SPLIT_GUESS) -> PlaylistEntry:
+                split_mode: str = SPLIT_GUESS, episode: bool = False) -> PlaylistEntry:
     display, artists = _split_artists(artist, split_mode)
     return PlaylistEntry(
         title=_clean(title),
@@ -176,6 +211,7 @@ def _make_entry(title, artist, album=None, duration_ms=None, isrc=None,
         artists=artists,
         primary_artist=artists[0] if artists else None,
         isrc=_clean(isrc),
+        unavailable=episode,
     )
 
 
@@ -206,20 +242,40 @@ def _parse_duration(raw) -> int | None:
 NAME_CAP = 100  # characters; a 300-character name made every picker option a wall of text
 
 
-def _finish(name: str, entries: list[PlaylistEntry], truncated: bool) -> ParsedPlaylist:
+def _cap_name(name: str) -> str:
     if len(name) > NAME_CAP:
-        name = name[: NAME_CAP - 1].rstrip() + "\u2026"
-    return ParsedPlaylist(name=name, entries=entries, truncated=truncated)
+        return name[: NAME_CAP - 1].rstrip() + "\u2026"
+    return name
+
+
+def _finish(name: str, entries: list[PlaylistEntry], truncated: bool) -> ParsedPlaylist:
+    return ParsedPlaylist(name=_cap_name(name), entries=entries, truncated=truncated)
 
 
 def _has_usable(playlists: list[ParsedPlaylist]) -> bool:
     return any(e.title and e.artist for p in playlists for e in p.entries)
 
 
+def _only_episodes(playlists: list[ParsedPlaylist]) -> bool:
+    entries = [e for p in playlists for e in p.entries]
+    return bool(entries) and all(e.unavailable for e in entries)
+
+
+def _refuse_empty(playlists: list[ParsedPlaylist]) -> None:
+    """Nothing usable: say so, naming podcast episodes when that is all
+    the upload holds."""
+    if _only_episodes(playlists):
+        raise PlaylistParseError("empty", PODCAST_MESSAGE)
+    raise PlaylistParseError("empty", EMPTY_MESSAGE)
+
+
 # --- decoding ---------------------------------------------------------------
 
 
 def _decode(data: bytes) -> str:
+    # Excel's "Unicode Text" save is UTF-16 with a byte-order mark.
+    if data[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        return data.decode("utf-16", errors="replace")
     try:
         return data.decode("utf-8-sig")
     except UnicodeDecodeError:
@@ -240,6 +296,7 @@ _SYNONYMS: dict[str, list[str]] = {
     "album": ["album name", "album"],
     "duration": ["track duration (ms)", "duration (ms)", "duration_ms", "duration"],
     "isrc": ["isrc"],
+    "uri": ["track uri", "spotify uri", "uri"],
 }
 _SYNONYMS_NORM = {k: [_norm_header(s) for s in v] for k, v in _SYNONYMS.items()}
 
@@ -301,12 +358,13 @@ def _parse_csv(text: str) -> list[ParsedPlaylist]:
             _parse_duration(row.get(columns["duration"])) if "duration" in columns else None,
             row.get(columns["isrc"]) if "isrc" in columns else None,
             split_mode,
+            episode="uri" in columns and _is_episode_uri(row.get(columns["uri"])),
         )
         for row in rows
     ]
     playlists = [_finish(DEFAULT_CSV_NAME, entries, truncated)]
     if not _has_usable(playlists):
-        raise PlaylistParseError("empty", EMPTY_MESSAGE)
+        _refuse_empty(playlists)
     return playlists
 
 
@@ -323,7 +381,7 @@ def _json_item(item) -> PlaylistEntry | None:
     episode = item.get("episode")
     if isinstance(episode, dict):
         # Kept in place with no artist so it shows as unavailable.
-        return _make_entry(episode.get("episodeName"), None)
+        return _make_entry(episode.get("episodeName"), None, episode=True)
     local = item.get("localTrack")
     if isinstance(local, dict):
         return _make_entry(local.get("trackName"), local.get("artistName"),
@@ -369,7 +427,71 @@ def _parse_json(text: str) -> list[ParsedPlaylist]:
     # A playlist with no entries has nothing to show; leave it out.
     playlists = [p for p in parsed if p is not None and p.entries]
     if not _has_usable(playlists):
-        raise PlaylistParseError("empty", EMPTY_MESSAGE)
+        _refuse_empty(playlists)
+    return playlists
+
+
+# --- zip ----------------------------------------------------------------------
+
+
+def _zip_member_name(member_name: str) -> str:
+    stem = PurePosixPath(member_name.replace("\\", "/")).stem.strip()
+    return prettify_name(stem)[:MAX_STRING] or DEFAULT_CSV_NAME
+
+
+def _is_csv_member(info: zipfile.ZipInfo) -> bool:
+    parts = PurePosixPath(info.filename.replace("\\", "/")).parts
+    return (not info.is_dir() and "__MACOSX" not in parts
+            and info.filename.lower().endswith(".csv"))
+
+
+def _parse_zip(data: bytes) -> list[ParsedPlaylist]:
+    """One playlist per CSV member. Each member is read with a bounded read,
+    never trusting the sizes in the archive's headers."""
+    try:
+        archive = zipfile.ZipFile(io.BytesIO(data))
+        members = [i for i in archive.infolist() if _is_csv_member(i)]
+    except (zipfile.BadZipFile, ValueError) as exc:
+        raise PlaylistParseError("unreadable", UNREADABLE_MESSAGE) from exc
+    if not members:
+        raise PlaylistParseError("unreadable", UNREADABLE_MESSAGE)
+    if len(members) > MAX_ZIP_MEMBERS:
+        raise PlaylistParseError("too_large", ZIP_TOO_LARGE_MESSAGE)
+    playlists: list[ParsedPlaylist] = []
+    total = 0
+    # Every member skipped so far held only podcast episodes.
+    only_podcasts = True
+    with archive:
+        for info in members:
+            # Encrypted members, and compression methods other than the two
+            # Exportify writes, are refused before any decompressor runs.
+            if info.flag_bits & 0x1 or info.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+                raise PlaylistParseError("unreadable", UNREADABLE_MESSAGE)
+            try:
+                with archive.open(info) as member:
+                    raw = member.read(MAX_BYTES + 1)
+            except (zipfile.BadZipFile, NotImplementedError, RuntimeError,
+                    zlib.error, EOFError) as exc:
+                raise PlaylistParseError("unreadable", UNREADABLE_MESSAGE) from exc
+            total += len(raw)
+            if len(raw) > MAX_BYTES or total > ZIP_TOTAL_FACTOR * MAX_BYTES:
+                raise PlaylistParseError("too_large", ZIP_TOO_LARGE_MESSAGE)
+            if raw.startswith(_ZIP_SIGNATURE):
+                only_podcasts = False
+                continue  # a nested archive is never opened
+            try:
+                parsed = _parse_csv(_decode(raw))
+            except PlaylistParseError as exc:
+                only_podcasts = only_podcasts and exc.message == PODCAST_MESSAGE
+                continue
+            name = _zip_member_name(info.filename)
+            for p in parsed:
+                p.name = _cap_name(name)
+            playlists.extend(parsed)
+            if sum(len(p.entries) for p in playlists) > MAX_ZIP_ENTRIES:
+                raise PlaylistParseError("too_large", ZIP_TOO_LARGE_MESSAGE)
+    if not playlists:
+        raise PlaylistParseError("empty", PODCAST_MESSAGE if only_podcasts else EMPTY_MESSAGE)
     return playlists
 
 
@@ -381,10 +503,13 @@ def parse_export(data: bytes) -> list[ParsedPlaylist]:
 
     Raises :class:`PlaylistParseError` with category ``too_large`` (before
     any decoding), ``unreadable`` (neither accepted shape, or no title and
-    artist columns) or ``empty`` (no entry with both a title and an artist).
+    artist columns) or ``empty`` (no entry with both a title and an artist;
+    the message names podcast episodes when the upload holds nothing else).
     """
     if len(data) > MAX_BYTES:
         raise PlaylistParseError("too_large", TOO_LARGE_MESSAGE)
+    if data.startswith(_ZIP_SIGNATURE):
+        return _parse_zip(data)
     text = _decode(data)
     stripped = text.lstrip()
     if stripped[:1] in ("{", "["):

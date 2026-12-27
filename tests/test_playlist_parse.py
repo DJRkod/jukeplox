@@ -4,7 +4,9 @@ generations, the size / row / string caps, and the named failure categories.
 All fixture data is fictional.
 """
 
+import io
 import json
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -316,6 +318,197 @@ def test_empty_input_is_empty_or_unreadable():
     with pytest.raises(PlaylistParseError) as info:
         parse_export(b"   \n")
     assert info.value.category in {"empty", "unreadable"}
+
+
+# --- zip archives, UTF-16, names, episodes ----------------------------------
+
+
+def _csv_bytes(rows):
+    lines = ["Track Name,Artist Name(s),Album Name,Track Duration (ms)"]
+    lines += [f"{t},{a},Fictional Album,200000" for t, a in rows]
+    return ("\n".join(lines) + "\n").encode()
+
+
+def _zip(members, method=zipfile.ZIP_STORED):
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", method) as zf:
+        for name, payload in members:
+            zf.writestr(name, payload)
+    return buf.getvalue()
+
+
+def test_zip_of_three_csvs_returns_three_named_playlists():
+    data = _zip([
+        ("playlists/grunge_night.csv", _csv_bytes([("Neon Ferry", "Ostra Vale")])),
+        ("playlists/Road trip.csv", _csv_bytes([("Satellite Heart", "Ostra Vale"), ("Low Tide", "Mara Quint")])),
+        ("playlists/late_set.csv", _csv_bytes([("Glass Orchard", "Mara Quint")])),
+    ])
+    pls = parse_export(data)
+    assert [p.name for p in pls] == ["Grunge night", "Road trip", "Late set"]
+    assert [len(p.entries) for p in pls] == [1, 2, 1]
+    for p in pls:
+        assert all(e.title not in ("Track Name", None) for e in p.entries)
+
+
+def test_deflated_zip_member_expanding_past_the_cap_is_too_large():
+    big = b"a" * (MAX_BYTES + 10)
+    data = _zip([("big.csv", big)], zipfile.ZIP_DEFLATED)
+    assert len(data) < MAX_BYTES
+    _expect_error(data, "too_large")
+
+
+def test_zip_with_101_csv_members_is_too_large():
+    row = _csv_bytes([("Neon Ferry", "Ostra Vale")])
+    data = _zip([(f"p{i}.csv", row) for i in range(101)])
+    _expect_error(data, "too_large")
+
+
+def test_zip_whose_total_expands_past_four_times_the_cap_is_too_large():
+    # Each member stays under the per-member cap; only the sum is over.
+    members = [(f"p{i}.csv", b"y" * (MAX_BYTES - 5)) for i in range(5)]
+    _expect_error(_zip(members, zipfile.ZIP_DEFLATED), "too_large")
+
+
+def test_zip_reads_only_csv_members():
+    data = _zip([
+        ("__MACOSX/._late_set.csv", b"junk"),
+        ("notes.txt", b"hello"),
+        ("late_set.csv", _csv_bytes([("Glass Orchard", "Mara Quint")])),
+    ])
+    [pl] = parse_export(data)
+    assert pl.name == "Late set"
+
+
+def test_zip_with_no_csv_is_unreadable():
+    _expect_error(_zip([("notes.txt", b"hello")]), "unreadable")
+
+
+def test_zip_with_an_encrypted_member_is_unreadable():
+    data = bytearray(_zip([("late_set.csv", _csv_bytes([("Glass Orchard", "Mara Quint")]))]))
+    # Set the encryption bit in both the local and the central directory header.
+    for sig in (b"PK\x03\x04", b"PK\x01\x02"):
+        i = data.find(sig)
+        off = i + (6 if sig == b"PK\x03\x04" else 8)
+        data[off] |= 0x01
+    _expect_error(bytes(data), "unreadable")
+
+
+def test_a_zip_inside_a_zip_is_not_expanded():
+    inner = _zip([("late_set.csv", _csv_bytes([("Glass Orchard", "Mara Quint")]))])
+    _expect_error(_zip([("nested.csv", inner)]), "empty")
+
+
+def test_zip_limit_refusals_name_the_zip_limit_not_the_upload_size():
+    # The archive is far under the upload limit, so blaming its size would be false.
+    row = _csv_bytes([("Neon Ferry", "Ostra Vale")])
+    many = _zip([(f"p{i}.csv", row) for i in range(101)])
+    assert len(many) < MAX_BYTES
+    err = _expect_error(many, "too_large")
+    assert "2 MiB" not in err.message and "100 playlists" in err.message
+    members = [(f"p{i}.csv", b"y" * (MAX_BYTES - 5)) for i in range(5)]
+    err = _expect_error(_zip(members, zipfile.ZIP_DEFLATED), "too_large")
+    assert "2 MiB" not in err.message
+
+
+def test_zip_member_in_another_compression_method_is_unreadable():
+    # Exportify writes stored or deflated members; other methods are refused
+    # rather than handed to a decompressor whose read cap varies by interpreter.
+    data = _zip([("late_set.csv", _csv_bytes([("Glass Orchard", "Mara Quint")]))], zipfile.ZIP_BZIP2)
+    _expect_error(data, "unreadable")
+
+
+def test_zip_whose_playlists_hold_too_many_entries_in_total_is_too_large():
+    # Every member is a legal playlist; only the combined entry count is over.
+    rows = [(f"Track {n}", "Ostra Vale") for n in range(1000)]
+    members = [(f"p{i}.csv", _csv_bytes(rows)) for i in range(60)]
+    err = _expect_error(_zip(members, zipfile.ZIP_DEFLATED), "too_large")
+    assert "2 MiB" not in err.message
+
+
+def test_utf16_tab_delimited_csv_reads_like_its_utf8_twin():
+    text = "Track Name\tArtist Name(s)\tAlbum Name\nNeon Ferry\tOstra Vale\tNight Crossings\n"
+    [twin] = parse_export(text.encode("utf-8"))
+    for enc in ("utf-16", "utf-16-be"):
+        raw = text.encode("utf-16") if enc == "utf-16" else b"\xfe\xff" + text.encode("utf-16-be")
+        [pl] = parse_export(raw)
+        assert [e.to_dict() for e in pl.entries] == [e.to_dict() for e in twin.entries]
+
+
+@pytest.mark.parametrize("raw,expected", [
+    ("grunge_night", "Grunge night"),
+    ("late_set", "Late set"),
+    ("Mixed_Case_Name", "Mixed_Case_Name"),
+    ("My playlist", "My playlist"),
+    ("plain", "plain"),
+])
+def test_prettify_name_only_touches_lowercase_underscore_names(raw, expected):
+    from app.playlist.parse import prettify_name
+    assert prettify_name(raw) == expected
+
+
+def test_csv_episode_rows_are_marked_unavailable():
+    data = (
+        "Track URI,Track Name,Artist Name(s)\n"
+        "spotify:episode:abc123,Tidal Notes 12,Harbour Radio\n"
+        "spotify:track:xyz789,Neon Ferry,Ostra Vale\n"
+    ).encode()
+    [pl] = parse_export(data)
+    assert [e.unavailable for e in pl.entries] == [True, False]
+
+
+def test_playlist_of_only_episode_rows_is_returned_marked_unavailable():
+    data = (
+        "Track URI,Track Name,Artist Name(s)\n"
+        "spotify:episode:abc123,Tidal Notes 12,Harbour Radio\n"
+    ).encode()
+    [pl] = parse_export(data)
+    assert all(e.unavailable for e in pl.entries)
+
+
+def test_json_episode_rows_are_marked_unavailable():
+    pls = parse_export(_load("spotify_data_download.json"))
+    assert pls[0].entries[2].unavailable is True
+
+
+def _podcast_json(*names):
+    return json.dumps({"playlists": [
+        {"name": n, "items": [
+            {"track": None, "episode": {"episodeName": f"{n} episode {i}"}, "localTrack": None}
+            for i in (1, 2)
+        ]}
+        for n in names
+    ]}).encode()
+
+
+def test_a_file_of_only_podcast_episodes_says_so():
+    """Spotify's data download keeps an episode with no artist; a file holding
+    nothing else is refused with the reason, not the generic empty message."""
+    err = _expect_error(_podcast_json("Harbour Radio Picks"), "empty")
+    assert "only podcast episodes" in err.message and "can't play" in err.message
+    err = _expect_error(_podcast_json("Harbour Radio Picks", "Tidal Notes Archive"), "empty")
+    assert "only podcast episodes" in err.message
+
+
+def test_csv_and_zip_of_only_artistless_episodes_say_so():
+    rows = "Track URI,Track Name,Artist Name(s)\nspotify:episode:abc123,Tidal Notes 12,\n"
+    err = _expect_error(rows.encode(), "empty")
+    assert "only podcast episodes" in err.message
+    err = _expect_error(_zip([("a.csv", rows.encode()), ("b.csv", rows.encode())]), "empty")
+    assert "only podcast episodes" in err.message
+
+
+def test_a_file_with_titleless_tracks_beside_episodes_keeps_the_generic_message():
+    from app.playlist.parse import EMPTY_MESSAGE
+    doc = json.dumps({"playlists": [{"name": "Odd Mix", "items": [
+        {"episode": {"episodeName": "Tidal Notes 3"}},
+        {"track": {"trackName": "", "artistName": "Ostra Vale"}},
+    ]}]}).encode()
+    assert _expect_error(doc, "empty").message == EMPTY_MESSAGE
+
+
+def test_empty_message_does_not_repeat_a_word():
+    err = _expect_error(b"Track Name,Artist Name(s)\n", "empty")
+    assert err.message.lower().count("json") <= 1
 
 
 def test_uploaded_entries_are_never_premarked_unavailable():
