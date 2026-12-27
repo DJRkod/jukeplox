@@ -142,9 +142,9 @@
     .qs-title { font-size: .65rem; color: var(--muted); margin-top: .2rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
     /* Search — #search-bar (sticky docked bar) + #search-filter-tabs + .filter-tab
-       now live single-source in static/browse/rail.css (2026-07-02 ce-debug). */
-    #search-bar input { width: 100%; padding: .65rem 1rem; border-radius: 8px; border: 1px solid var(--border); background: var(--surface); color: var(--text); font-size: .95rem; }
-    #search-bar input:focus { outline: none; border-color: var(--accent); }
+       now live single-source in static/browse/rail.css (2026-07-02 ce-debug). The
+       input's look is the shared .jp-field there; only its width is set here. */
+    #search-bar input { width: 100%; }
     /* Clear-× affordance (treatment C) — scheme-following via accent vars */
     #search-bar .search-field { position: relative; display: flex; align-items: center; }
     #search-bar .search-field input { padding-right: 2.6rem; }
@@ -412,7 +412,7 @@
     <div id="search-view" class="view active">
       <div id="search-bar">
         <div class="search-field">
-          <input type="search" id="search-input" placeholder="Search tracks, albums, artists, genres…">
+          <input type="search" id="search-input" class="jp-field" placeholder="Search tracks, albums, artists, genres…">
           <button class="search-clear" type="button" aria-label="Clear search">✕</button>
         </div>
         <div id="search-filter-tabs" role="tablist" aria-label="Search filters">

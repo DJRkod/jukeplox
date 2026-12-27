@@ -81,6 +81,11 @@ const queueReceipts = {
     catch { return []; }
   },
   _write(list) {
+    // The queue holds at most 500 rows, so receipts past that many entries are
+    // stale; the oldest go first. This bounds the store while a truncated
+    // queue skips pruning.
+    let n = list.reduce((s, r) => s + (r.entries ? r.entries.length : 1), 0);
+    while (n > 500 && list.length > 1) { const r = list.shift(); n -= r.entries ? r.entries.length : 1; }
     try { localStorage.setItem(this.KEY, JSON.stringify(list)); }
     catch { /* private mode / quota — ownership silently degrades, no crash */ }
   },
@@ -124,9 +129,13 @@ const queueReceipts = {
   },
   // Hygiene: drop receipts whose entries are no longer upcoming (played,
   // host-removed, self-removed) so storage stays bounded. Called on every
-  // queue render.
-  prune(queueItems) {
-    const present = new Set((queueItems || []).map(i => this._key(i)));
+  // queue render. While queueTotal says the guest sees only the front of the
+  // queue, an absent row may sit beyond the window rather than be gone, so
+  // nothing is dropped until the whole queue is on screen again.
+  prune(queueItems, queueTotal) {
+    const items = queueItems || [];
+    if (queueTotal > items.length) return;
+    const present = new Set(items.map(i => this._key(i)));
     const list = this.load().map(r => {
       if (r.entries) {
         const kept = r.entries.filter(e => present.has(this._key(e)));
@@ -194,13 +203,16 @@ const surpriseTokens = {
     return token;
   },
   has(token) { return !!token && this.load().some((e) => e.t === token); },
-  forget(token) { this._write(this.load().filter((e) => e.t !== token)); },
   // Hygiene: drop a token only when its row is absent AND it is older than the
   // grace window. A freshly reserved token whose row hasn't landed yet is within
   // grace → KEPT (fixes the prune-before-land race); a played/removed row's token
-  // is absent + eventually old → reaped. Called on every queue render.
-  prune(queueItems) {
-    const present = new Set((queueItems || []).map((i) => i.owner_token).filter(Boolean));
+  // is absent + eventually old → reaped. Called on every queue render. A
+  // truncated queue (queueTotal past the rows received) drops nothing: the
+  // token's rows may sit beyond the guest window, and CAP still bounds growth.
+  prune(queueItems, queueTotal) {
+    const items = queueItems || [];
+    if (queueTotal > items.length) return;
+    const present = new Set(items.map((i) => i.owner_token).filter(Boolean));
     const now = Date.now();
     this._write(this.load().filter((e) => present.has(e.t) || (now - e.ts) < this.GRACE_MS));
   },
@@ -208,36 +220,71 @@ const surpriseTokens = {
 
 // Guest remove plan (unify-queue-remove U3): returns { singles, albums } for the
 // shared playback renderer (static/playback/index.js _renderRemovePlan), which
-// draws the ✕ chip + full-height album bar. Guest scope = the browser's OWN
-// entries only (receipt). Single adds → a chip; an album the guest added → one
-// bar over its contiguous run (bar only, no per-row ✕ — album-as-unit). Each
-// remove() redeems the receipt via /api/queue/undo, drops it locally, and toasts;
-// the server's queue_changed broadcast re-renders for every client.
-function guestRemovePlan(items) {
-  const remove = async (body, msg, token) => {
+// draws the ✕ chip + full-height group bar. Guest scope = the browser's OWN
+// entries only (a token it reserved, or a receipt). Single adds and Surprise
+// picks → a chip; an album the guest added → one bar over its contiguous run
+// (bar only, no per-row ✕ — album-as-unit). A playlist batch → one bar over a
+// run of two or more rows sharing an owner_token, labelled as playlist tracks,
+// with each row still removable on its own. Every remove redeems entries via
+// /api/queue/undo, never a token; the server's queue_changed broadcast
+// re-renders for every client.
+function guestRemovePlan(items, opts) {
+  const key = (e) => queueReceipts._key(e);
+  const entryOf = (it) => ({ track_id: it.track_id, added_at: it.added_at });
+  // On a truncated queue the bar also takes the batch receipt's rows beyond
+  // the window. A row the host moved out of the run but still on screen stays.
+  const truncated = !!opts && opts.queueTotal > items.length;
+  const onScreen = new Set(items.map(key));
+  const remove = async (body, msg) => {
     const [status] = await api('POST', '/api/queue/undo', body);
     if (status === 200) {
       queueReceipts.forget(body);
-      if (token) surpriseTokens.forget(token);
       showToast(msg);
     } else showToast('Could not remove');
+  };
+  const removePlaylistRun = async (entries) => {
+    const [status, data] = await api('POST', '/api/queue/undo', { entries });
+    if (status !== 200 || !data) { showToast('Could not remove'); return; }
+    const removed = data.removed || 0;
+    showToast(removed === 0 ? 'Already gone'
+      : `Removed ${removed} playlist track${removed === 1 ? '' : 's'}`
+        + (removed < entries.length ? ` — ${entries.length - removed} had already left the queue` : ''));
+  };
+  const playlistGroup = (i, j, receipt) => {
+    const idxs = [];
+    const entries = [];
+    for (let k = i; k < j; k++) { idxs.push(k); entries.push(entryOf(items[k])); }
+    if (truncated && receipt) receipt.entries.forEach((e) => { if (!onScreen.has(key(e))) entries.push(e); });
+    const rowRemovers = idxs.map((k) => () => remove(entryOf(items[k]), 'Removed from queue'));
+    return { idxs, label: 'Remove these playlist tracks', remove: () => removePlaylistRun(entries), rowRemovers };
   };
   const singles = [];
   const albums = [];
   let i = 0;
   while (i < items.length) {
-    // Token-owned (surprise) rows first: ownership is proven by a pre-stored
-    // owner_token the server echoes on the row, so it survives a lost response.
-    // The removal body (track_id, added_at) is read straight off the queue row.
     const item = items[i];
-    if (surpriseTokens.has(item.owner_token)) {
-      const body = { track_id: item.track_id, added_at: item.added_at };
-      const token = item.owner_token;
-      singles.push({ idx: i, remove: () => remove(body, 'Removed from queue', token) });
+    // Token-owned rows first: ownership is proven by a pre-stored owner_token
+    // the server echoes on the row, so it survives a lost response. A run of
+    // two or more is a playlist batch; one row is a Surprise pick.
+    const token = item.owner_token;
+    if (surpriseTokens.has(token)) {
+      let j = i + 1;
+      while (j < items.length && items[j].owner_token === token) j++;
+      if (j - i >= 2) {
+        let receipt = null;   // the batch's receipt, when its response arrived
+        for (let k = i; k < j && !receipt; k++) {
+          const o = queueReceipts.ownedFor(items[k]);
+          if (o && o.kind === 'batch') receipt = o.body;
+        }
+        albums.push(playlistGroup(i, j, receipt));
+        i = j;
+        continue;
+      }
+      singles.push({ idx: i, remove: () => remove(entryOf(item), 'Removed from queue') });
       i++;
       continue;
     }
-    const owned = queueReceipts.ownedFor(items[i]);
+    const owned = queueReceipts.ownedFor(item);
     if (!owned) { i++; continue; }
     if (owned.kind === 'single') {
       const body = owned.body;
@@ -245,7 +292,7 @@ function guestRemovePlan(items) {
       i++;
       continue;
     }
-    // batch: gather the contiguous run of the SAME album add.
+    // batch: gather the contiguous run of the SAME add.
     const batchId = owned.batchId;
     const body = owned.body;
     let j = i;
@@ -254,9 +301,14 @@ function guestRemovePlan(items) {
       if (!o || o.kind !== 'batch' || o.batchId !== batchId) break;
       j++;
     }
-    const idxs = [];
-    for (let k = i; k < j; k++) idxs.push(k);
-    albums.push({ idxs, remove: () => remove(body, 'Removed your album') });  // bar only
+    // The token store lost this batch's token, but its rows still carry the
+    // token the server stamped (an album add carries none): still a playlist.
+    if (item.owner_token && j - i >= 2) albums.push(playlistGroup(i, j, body));
+    else {
+      const idxs = [];
+      for (let k = i; k < j; k++) idxs.push(k);
+      albums.push({ idxs, remove: () => remove(body, 'Removed your album') });  // bar only
+    }
     i = j;
   }
   return { singles, albums };
@@ -330,8 +382,9 @@ const playbackHandle = mountPlayback({
   nowPlaying: { el: '#np-panel', progressEl: '#np-progress' },   // no onSeek — guests can't seek
   // Remove (✕) on the guest's OWN upcoming entries only, via the shared
   // remove renderer: single → chip, owned album → one full-height bar
-  // (album-as-unit, no per-row ✕). The plan supplies ownership + remove
-  // actions; the shared module draws it (unify-queue-remove U3).
+  // (album-as-unit, no per-row ✕), own playlist batch → one bar plus a ✕ per
+  // row. The plan supplies ownership + remove actions; the shared module draws
+  // it (unify-queue-remove U3).
   queue: { el: '#queue-list', removePlan: guestRemovePlan },
   history: { el: '#history-strip' },
   toast: showToast,
@@ -377,9 +430,11 @@ const playbackHandle = mountPlayback({
 async function refreshQueueState() {
   const [, queue] = await api('GET', '/api/queue');
   if (queue) {
-    queueReceipts.prune(queue.queue);  // bound storage; drop receipts for gone entries
-    surpriseTokens.prune(queue.queue); // and the durable ownership tokens
-    playbackHandle.applyQueue(queue.queue, queue.history);
+    // Bound storage: drop receipts and ownership tokens for gone entries. The
+    // full upcoming length keeps ownership of rows beyond the guest window.
+    queueReceipts.prune(queue.queue, queue.queue_total);
+    surpriseTokens.prune(queue.queue, queue.queue_total);
+    playbackHandle.applyQueue(queue.queue, queue.history, queue.queue_total);
     // Hydrate/resync browse embers from the snapshot (load / ws.onopen /
     // visibilitychange), so a fresh navigator and a dropped-frame client both
     // converge (added-to-queue plan).
@@ -435,9 +490,9 @@ function connectWS() {
     else if (msg.type === 'output_session') playbackHandle.applyOutputSession(msg);
     else if (msg.type === 'track_skipped') playbackHandle.showSkipped(msg);
     else if (msg.type === 'queue_changed') {
-      queueReceipts.prune(msg.queue);
-      surpriseTokens.prune(msg.queue);
-      playbackHandle.applyQueue(msg.queue, msg.history);
+      queueReceipts.prune(msg.queue, msg.queue_total);
+      surpriseTokens.prune(msg.queue, msg.queue_total);
+      playbackHandle.applyQueue(msg.queue, msg.history, msg.queue_total);
       // Feed browse queue membership so track-row embers update live for every
       // client (added-to-queue plan). Null-guard: browse mounts in an IIFE and a
       // broadcast can race first paint (the appearanceHandle guard precedent).
@@ -449,6 +504,10 @@ function connectWS() {
       // Null-guard: the engine mounts in an IIFE below; a broadcast can
       // race the first paint (the switchTab guard precedent).
       if (appearanceHandle) appearanceHandle.onAppearanceChanged(msg);
+    } else if (msg.type === 'guest_facets_changed') {
+      // The host hid or showed a Browse tab: apply it through the appearance
+      // engine so its cached facets stay current for later repaints.
+      if (appearanceHandle) appearanceHandle.onFacetsChanged(msg.browse_facets);
     }
   };
   ws.onclose = () => {
@@ -483,6 +542,9 @@ connectWS();
     // request, the same durable store Surprise Me uses, so the guest can
     // remove bulk-added rows even when the response is lost.
     reserveOwnerToken: () => surpriseTokens.reserve(),
+    // A playlist_hidden refusal means this page slept through the live hide:
+    // refetch /api/appearance so the tab hides the same way the event does.
+    refreshFacets: () => { if (appearanceHandle) appearanceHandle.onReconnect(); },
   });
   appearanceHandle = mountAppearance({ getHandle: () => browseHandle, getPlaybackHandle: () => playbackHandle });
 })();

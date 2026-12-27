@@ -147,6 +147,10 @@ async def get_queue():
         "queue": queue_rows,
         "history": history_rows,
         "is_locked": q.is_locked,
+        # The full upcoming length before the guest_n cut, so the page keeps
+        # ownership of its rows that sit beyond the window rather than
+        # treating them as played.
+        "queue_total": len(q.queue),
     }
 
 
@@ -1753,6 +1757,18 @@ async def _viewer_is_admin(request: Request) -> bool:
     return bool(await session_mgr.validate_session(token))
 
 
+async def _playlist_hidden_from(request: Request) -> bool:
+    """True when the host has hidden the Playlist tab and this viewer is a
+    guest. The upload, link-read and Add all routes refuse such a viewer, so a
+    guest page that has not yet heard about the hide cannot keep spending
+    YouTube quota or filling the queue. The host's own Playlist tab calls the
+    same routes, so an admin session passes."""
+    from app import database
+    if await database.get_setting("facet_playlist") != "0":
+        return False
+    return not await _viewer_is_admin(request)
+
+
 @router.get("/api/track-ratings")
 async def track_ratings(request: Request):
     """Map {track_id: stars} for pip rendering + the 'rated' sort. Empty for
@@ -2385,6 +2401,10 @@ async def _batch_queue_add(track_ids: list[str], owner_token: str | None,
 @router.post("/api/queue/batch")
 async def append_batch_to_queue(body: QueueBatchRequest, request: Request):
     from app import database
+    # The hidden tab is checked first, so a stale page converges on the hide
+    # rather than on a bulk-add message.
+    if await _playlist_hidden_from(request):
+        raise HTTPException(status_code=403, detail="playlist_hidden")
     if not await database.get_guest_bulk_add() and not await _viewer_is_admin(request):
         raise HTTPException(status_code=403, detail="bulk_add_disabled")
     return await _batch_queue_add(body.track_ids, body.owner_token, bypass_lock=False)

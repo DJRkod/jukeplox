@@ -56,15 +56,26 @@ class QueueChangedEvent:
     queue: list[QueueItem] = field(default_factory=list)
     history: list[QueueItem] = field(default_factory=list)
     is_locked: bool = False
+    # The full upcoming length, taken before any truncation. A guest receives
+    # only the first guest_n rows; this total lets the page tell a row beyond
+    # its window from a row that has played, so it keeps ownership of the
+    # former. Filled from the queue when not given; truncated() keeps it.
+    queue_total: int | None = None
+
+    def __post_init__(self) -> None:
+        if self.queue_total is None:
+            self.queue_total = len(self.queue)
 
     def to_json(self) -> dict:
         return asdict(self)
 
     def truncated(self, n: int | None, m: int | None) -> "QueueChangedEvent":
-        """Return a copy with queue/history capped to N and M entries (None = unlimited)."""
+        """Return a copy with queue/history capped to N and M entries (None =
+        unlimited), still carrying the untruncated queue_total."""
         q = self.queue[:n] if n is not None else self.queue
         h = self.history[:m] if m is not None else self.history
-        return QueueChangedEvent(type=self.type, queue=q, history=h, is_locked=self.is_locked)
+        return QueueChangedEvent(type=self.type, queue=q, history=h, is_locked=self.is_locked,
+                                 queue_total=self.queue_total)
 
 
 @dataclass
@@ -89,6 +100,21 @@ class AppearanceChangedEvent:
     # connected clients live (admin + guests), the same way scheme/view do.
     rating_style: str = "stars"
     guest_bulk_add: bool = False
+
+    def to_json(self) -> dict:
+        return asdict(self)
+
+
+@dataclass
+class GuestFacetsChangedEvent:
+    """The host changed which Browse tabs guests see. Sent to guest sockets
+    only, and only when a value changed, so a hidden tab leaves open guest
+    pages within seconds. Carries the same dict ``/api/appearance`` serves as
+    ``browse_facets``. Kept apart from AppearanceChangedEvent because the
+    facet keys save the instant they change, and the appearance event
+    repaints every guest page."""
+    type: str = "guest_facets_changed"
+    browse_facets: dict[str, bool] = field(default_factory=dict)
 
     def to_json(self) -> dict:
         return asdict(self)

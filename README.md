@@ -188,7 +188,7 @@ under **Setup → Settings → Browse tabs for guests**.
    from your server, so a website or app restriction blocks it. Under **API restrictions**
    choose **Restrict key** and tick **YouTube Data API v3**. Save.
 5. In Jukeplox, paste the key under **Setup → Settings → YouTube links** and click
-   **Save key**. Jukeplox checks it with Google once and refuses a key that doesn't work,
+   **Save Settings**. Jukeplox checks it with Google once and refuses a key that doesn't work,
    saying why (the API not enabled, a restriction, or the day's quota used up).
 
 Google's own guide: [Implement authorization](https://developers.google.com/youtube/registering_an_application) (YouTube Data API docs).

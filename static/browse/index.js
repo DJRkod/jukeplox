@@ -4175,17 +4175,25 @@
   const _PL_SHOWN_KEY = 'jukeplox.playlists.shown';
   const _PL_CAP = 10;
   // Spotify playlist links the search box recognises, bare or inside pasted
-  // text (a share sheet wraps the link in words): open.spotify.com with an
-  // optional locale segment, the spotify: URI, or a spotify.link short link.
+  // text (a share sheet wraps the link in words, quotes or a "Link:" label):
+  // open.spotify.com with an optional locale segment, the spotify: URI, or a
+  // spotify.link short link. No lookbehind, so the regression pin can run the
+  // pattern in Python.
+  const _PL_URL_IN_TEXT = /(?:^|[\s(\["'\u201c\u2018:])(?:(?:https?:\/\/)?open\.spotify\.com\/(?:intl-[a-z]{2}(?:-[a-z]{2})?\/)?playlist\/[A-Za-z0-9]{22}(?:[?#]\S*)?|spotify:playlist:[A-Za-z0-9]{22}|https?:\/\/spotify\.link\/[A-Za-z0-9]+(?:[?#]\S*)?)(?![A-Za-z0-9])/i;
+  // Spotify album and track links are not playlists, but the same export
+  // guidance applies, so the search box and the Load field recognise them too.
+  // _PL_URL_IN_TEXT stays playlist-only. No lookbehind, as above.
+  const _PL_SPOTIFY_ITEM_IN_TEXT = /(?:^|[\s(\["'\u201c\u2018:])(?:(?:https?:\/\/)?open\.spotify\.com\/(?:intl-[a-z]{2}(?:-[a-z]{2})?\/)?(?:album|track)\/[A-Za-z0-9]{22}|spotify:(?:album|track):[A-Za-z0-9]{22})(?![A-Za-z0-9])/i;
+  // YouTube and YouTube Music links, bare or inside pasted text (after a
+  // space, bracket, quote or colon): any youtube.com subdomain or youtu.be
+  // address. A playlist link is read; any other YouTube link still goes to the
+  // tab, where the server's not-a-playlist sentence explains it instead of an
+  // empty search. The first group is the link itself, without closing quotes.
   // No lookbehind, so the regression pin can run the pattern in Python.
-  const _PL_URL_IN_TEXT = /(?:^|[\s(\[])(?:(?:https?:\/\/)?open\.spotify\.com\/(?:intl-[a-z]{2}(?:-[a-z]{2})?\/)?playlist\/[A-Za-z0-9]{22}(?:[?#]\S*)?|spotify:playlist:[A-Za-z0-9]{22}|https?:\/\/spotify\.link\/[A-Za-z0-9]+(?:[?#]\S*)?)(?![A-Za-z0-9])/i;
-  // YouTube and YouTube Music links, bare or inside pasted text: any
-  // youtube.com subdomain or youtu.be address. A playlist link (list= in the
-  // query) is read; any other YouTube link still goes to the tab, where the
-  // server's not-a-playlist sentence explains it instead of an empty search.
-  // The first group is the link itself. No lookbehind, so the regression pin
-  // can run the pattern in Python.
-  const _PL_YT_IN_TEXT = /(?:^|[\s(\[])((?:https?:\/\/)?(?:[a-z0-9-]+\.)*(?:youtube\.com|youtu\.be)\/[^\s]*)/i;
+  const _PL_YT_IN_TEXT = /(?:^|[\s(\["'\u201c\u2018:])((?:https?:\/\/)?(?:[a-z0-9-]+\.)*(?:youtube\.com|youtu\.be)\/[^\s"'\u201d\u2019]*)/i;
+  // The playlist identifier in a YouTube link: list= in the query, or a
+  // YouTube Music browse/VL address (VL followed by the playlist id).
+  const _PL_YT_LIST_ID = /(?:[?&]list=|\/browse\/VL)([A-Za-z0-9_-]+)/;
   // Matched rows cached per playlist against the catalog version (stamp plus
   // pattern-rules digest): a reload or a picker switch opens instantly; a
   // rescan, a rule save or a same-name re-upload re-matches.
@@ -4211,6 +4219,14 @@
     quota: 'Your YouTube key\u2019s daily limit is used up; it resets at midnight Pacific time.',
   };
   const _PL_YT_READING = 'Reading the YouTube playlist\u2026';
+  // A failed read or upload blames YouTube, the link or the file only when the
+  // server's answer names that cause; anything else is the jukebox's problem.
+  const _PL_NO_REACH = 'Couldn\u2019t reach the jukebox. Check the connection and try again.';
+  const _PL_JUKEBOX_LINK = 'The jukebox had a problem reading that link. Try again in a minute.';
+  const _PL_JUKEBOX_FILE = 'The jukebox had a problem reading that file. Try again in a minute.';
+  // The host turning the Playlist tab off, in the words the server refuses with.
+  const _PL_TAB_OFF = 'The host has turned off the Playlist tab.';
+  let _plOffAnnounced = false;    // the tab going off was already explained; re-armed when it comes back
   let _plGen = 0;
   let _plRendered = false;        // first render started; paints are gated on this, not on visibility
   let _plLoading = new Map();
@@ -4218,11 +4234,33 @@
   let _plSummaryEl = null;
   let _plShowGuide = false;
   let _plPendingLink = null;      // a YouTube link from the search box, read when the view renders or activates
+  let _plHeldLink = '';           // a link typed into the Load field while a read ran; the rebuilt card takes it
   let _plUndoKey = null;          // playlist key whose Undo toast is pending, if any
   let _plAddAllBusy = false;      // a bulk add is in flight; rebuilt buttons stay disabled
   let _plJustAdded = 0;           // count from the last bulk add, shown until the next render
   let _nowPlayingId = null;       // the current track is not "available" to add again
   let _plPartial = null;          // rows matched so far when a chunk failed, so Retry resumes
+  // One counter orders every load action: a link read or upload starting, a
+  // picker change, a chooser pick, a removal. A result whose action has been
+  // overtaken is stored and announced, but does not take over the view.
+  let _plIntent = 0;
+  const _plReading = new Set();   // link reads still running; the card says "Reading…" while any is
+  let _plChooser = null;          // a multi-playlist file's chooser { lists, picked }, repainted with the card
+  // The "Only in library" filter: one device-wide remembered choice; absent,
+  // each playlist starts from its hit rate.
+  const _PL_ONLY_KEY = 'jukeplox.playlists.onlyInLibrary';
+  let _plShownRef = null;         // the playlist record the view is rendering
+  let _plOnly = false;            // the shown rows hide what cannot play
+  let _plOnlyDeferred = null;     // a filter default held back until the person's next visit
+  // The place in the shown list: { key, loaded_at, idx, offset }. Rows carry
+  // data-pl-idx because a playlist can repeat a track and unavailable rows
+  // have no id; key and loaded_at keep another or re-uploaded playlist from
+  // inheriting it.
+  let _plAnchor = null;
+  let _plAnchorFrame = 0;
+  let _plPlacing = null;          // a place a re-render is putting back; the recorder holds off meanwhile
+  let _plCardReturn = null;       // the place ＋ Load opened from
+  let _plPlaceWired = false;
 
   // localStorage lists: a missing, corrupt or over-quota store is simply empty
   // (private mode: this device forgets on reload).
@@ -4230,13 +4268,21 @@
     try { const v = JSON.parse(localStorage.getItem(key)); return Array.isArray(v) ? v : []; }
     catch { return []; }
   }
+  // Returns whether it wrote: a full store throws, and the caller decides what
+  // to drop and whether to say so.
   function _lsWrite(key, list) {
-    try { localStorage.setItem(key, JSON.stringify(list)); } catch { /* as above */ }
+    try { localStorage.setItem(key, JSON.stringify(list)); return true; } catch { return false; }
   }
 
   const _playlistStore = {
-    load() { return _lsList(_PL_KEY); },
-    _write(list) { _lsWrite(_PL_KEY, list); },
+    // A record that fails the shape check (edited by hand, or cut short) is
+    // skipped, so one damaged playlist cannot break the tab.
+    _ok(p) {
+      return !!p && typeof p === 'object' && typeof p.key === 'string' && typeof p.name === 'string'
+        && Array.isArray(p.entries) && p.entries.every(e => !!e && typeof e === 'object');
+    },
+    load() { return _lsList(_PL_KEY).filter(p => this._ok(p)); },
+    _write(list) { return _lsWrite(_PL_KEY, list); },
     keyFor(name) { return (name || '').trim().toLowerCase().replace(/\s+/g, ' ') || 'playlist'; },
     // An uploaded playlist is keyed by its normalised name and a YouTube one by
     // its playlist identifier, so the two never replace each other. The same
@@ -4249,11 +4295,34 @@
       const record = { key, name, loaded_at: Date.now(), truncated: !!truncated, entries };
       if (youtubeId) { record.source = 'youtube'; record.source_id = youtubeId; }
       list.unshift(record);
-      this._write(list.slice(0, _PL_CAP));
-      return { key, evicted: list.slice(_PL_CAP) };
+      // A full store: the matched-rows cache is only a speed-up, so it goes
+      // and the write is tried once more. Eviction is reported only for a
+      // write that happened.
+      let ok = this._write(list.slice(0, _PL_CAP));
+      if (!ok) {
+        try { localStorage.removeItem(_PL_MATCH_KEY); } catch { /* as above */ }
+        ok = this._write(list.slice(0, _PL_CAP));
+      }
+      return { key, ok, loaded_at: record.loaded_at, evicted: ok ? list.slice(_PL_CAP) : [] };
     },
-    shown() { try { return localStorage.getItem(_PL_SHOWN_KEY) || ''; } catch { return ''; } },
-    setShown(key) { try { localStorage.setItem(_PL_SHOWN_KEY, key); } catch { /* as above */ } },
+    // The shown playlist is per browser tab (sessionStorage), seeded from the
+    // device's last shown one when the tab first opens; the store itself is
+    // per device (localStorage).
+    shown() {
+      let k = null;
+      try { k = sessionStorage.getItem(_PL_SHOWN_KEY); } catch { /* as above */ }
+      if (k !== null) return k;
+      try { k = localStorage.getItem(_PL_SHOWN_KEY) || ''; } catch { k = ''; }
+      this._pin(k);
+      return k;
+    },
+    _pin(key) { try { sessionStorage.setItem(_PL_SHOWN_KEY, key); } catch { /* as above */ } },
+    // Showing a playlist overtakes any load still running.
+    setShown(key) {
+      _plIntent++;
+      this._pin(key);
+      try { localStorage.setItem(_PL_SHOWN_KEY, key); } catch { /* as above */ }
+    },
     // Remove returns what it took and where it sat, so an undo can put it back.
     remove(key) {
       const list = this.load();
@@ -4272,15 +4341,19 @@
       if (current.some(p => p.key === entry.key && p.loaded_at > entry.loaded_at)) return { restored: false, evicted: [] };
       const list = current.filter(p => p.key !== entry.key);
       list.splice(Math.min(index, list.length), 0, entry);
-      this._write(list.slice(0, _PL_CAP));
-      return { restored: true, evicted: list.slice(_PL_CAP) };
+      const ok = this._write(list.slice(0, _PL_CAP));
+      return { restored: ok, evicted: ok ? list.slice(_PL_CAP) : [] };
     },
     // The loaded lists plus which one is shown: the remembered key when it
-    // still exists, else the most recently loaded.
+    // still exists, else the most recently loaded, pinned to this tab so a
+    // load in another tab does not move it.
     resolve() {
       const lists = this.load();
       let shownKey = this.shown();
-      if (!lists.some(p => p.key === shownKey)) shownKey = lists.length ? lists[0].key : '';
+      if (!lists.some(p => p.key === shownKey)) {
+        shownKey = lists.length ? lists[0].key : '';
+        if (shownKey) this._pin(shownKey);
+      }
       return { lists, shownKey, shown: lists.find(p => p.key === shownKey) || null };
     },
   };
@@ -4311,11 +4384,21 @@
     const el = document.getElementById('playlist-list');
     if (!el) return;
     _plRendered = true;
+    if (!_plPlaceWired) {
+      _plPlaceWired = true;
+      document.addEventListener('scroll', _plOnScroll, { capture: true, passive: true });
+    }
     el.innerHTML = '';
     _plRows = null;
     _plSummaryEl = null;
+    _plOnly = false;
+    _plOnlyDeferred = null;
+    _plCardReturn = null;
 
     const { lists, shownKey, shown } = _playlistStore.resolve();
+    _plShownRef = shown;
+    _plPlacing = _plAnchor && shown && _plAnchor.key === shown.key && _plAnchor.loaded_at === shown.loaded_at
+      ? _plAnchor : null;
 
     // The header holds the picker and the summary; with nothing loaded there
     // is nothing to pin, so it is hidden rather than left as an empty band.
@@ -4326,11 +4409,16 @@
     const summary = document.createElement('div');
     summary.className = 'pl-summary';
     summary.hidden = !shown;
-    summary.innerHTML = '<span class="pl-count"></span><span class="pl-bulk-slot"></span>';
+    summary.innerHTML = '<span class="pl-count"></span><span class="pl-filter-slot"></span><span class="pl-bulk-slot"></span>';
     head.appendChild(summary);
     el.appendChild(head);
     const card = _plIntakeCard(!lists.length || _plShowGuide || !!_plPendingLink);
     if (_plShowGuide) { _plApplyLinkGuide(card); _plShowGuide = false; }
+    // Escape closes the card the way ＋ Load does, once there is a list to go
+    // back to (the open chooser takes its own Escape first).
+    card.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && el.querySelector('.pl-add')) { e.preventDefault(); _plSetCardOpen(false); }
+    });
     el.appendChild(card);
     if (_plPendingLink) _plConsumeLink(card);
     const addBtn = el.querySelector('.pl-add');
@@ -4346,9 +4434,10 @@
     catch (_) { version = null; }
     if (gen !== _plGen) return;
     let rows = _matchCache.get(shown.key, version, shown.loaded_at);
+    const matched = !rows;
 
     if (rows) {
-      _plPaintRows(host, rows);
+      _plPaintRows(host, rows, 0);
     } else {
       // Chunked so rows appear as they match; a failed chunk keeps what landed
       // and Retry resumes from it. Nothing is cached until the last chunk, and
@@ -4364,11 +4453,11 @@
       host.appendChild(progress);
       const count = progress.querySelector('.pl-progress-count');
       const bar = progress.querySelector('.pl-progress-bar i');
-      summary.querySelector('.pl-count').textContent = 'Matching…';
       const rowsHost = document.createElement('div');
       host.appendChild(rowsHost);
       const paint = (from) => {
-        _plPaintRows(rowsHost, rows.slice(from));
+        _plPaintRows(rowsHost, rows.slice(from), from);
+        if (_plPlacing && _plPlace(_plPlacing)) _plPlacing = null;
         count.innerHTML = `Matched <b>${rows.length.toLocaleString()} of ${total.toLocaleString()}</b>…`;
         bar.style.width = total ? `${Math.round(100 * rows.length / total)}%` : '0%';
       };
@@ -4403,7 +4492,12 @@
         if (slot) slot.innerHTML = '';   // nothing is matching any more
         count.innerHTML = `Matched <b>${rows.length.toLocaleString()} of ${total.toLocaleString()}</b> — couldn’t finish. `;
         progress.querySelector('small').textContent = 'Retry picks up where it stopped';
-        summary.querySelector('.pl-count').textContent = '';
+        // The strip reports what did match rather than sitting empty.
+        const got = rows.filter(r => r.track_id).length;
+        summary.querySelector('.pl-count').innerHTML =
+          `<b>${got.toLocaleString()} of the first ${rows.length.toLocaleString()}</b> in the library`;
+        summary.hidden = !rows.length;
+        _plPlacing = null;
         const retry = document.createElement('button');
         retry.type = 'button';
         retry.className = 'pl-retry jp-pill';
@@ -4419,13 +4513,200 @@
     _plRows = rows;
     _plSummaryEl = summary;
     const available = rows.filter(r => r.track_id).length;
+    const unit = shown.source === 'youtube' ? 'videos' : 'tracks';
+    // The server marks Spotify podcast episodes unavailable before matching.
+    const podcastOnly = !available && shown.source !== 'youtube' && shown.entries.length > 0
+      && shown.entries.every(e => e.unavailable);
     summary.querySelector('.pl-count').innerHTML =
-      `<b>${available.toLocaleString()} of ${rows.length.toLocaleString()}</b> in the library`
+      (podcastOnly ? 'This playlist holds only podcast episodes, which can\u2019t be matched.'
+        : !available ? `None of these ${rows.length.toLocaleString()} ${unit} are in the library.`
+        : `<b>${available.toLocaleString()} of ${rows.length.toLocaleString()}</b> in the library<span class="pl-hidden"></span>`)
       + (!shown.truncated ? ''
         : shown.source === 'youtube'
           ? `<span class="pl-cut">Cut at the first ${(1000).toLocaleString()} videos \u2014 split the playlist on YouTube to load the rest.</span>`
-          : `<span class="pl-cut">Cut at the first ${(1000).toLocaleString()} tracks — upload a shorter export for the rest.</span>`);
+          : `<span class="pl-cut">Cut at the first ${(1000).toLocaleString()} tracks — split the playlist in Spotify and export the rest.</span>`);
+    // A landscape phone hides the cut line to keep the header on one line; its
+    // text stays on the strip's tooltip.
+    const cutEl = summary.querySelector('.pl-count .pl-cut');
+    summary.title = cutEl ? cutEl.textContent : '';
+    _plStartFilter(host, matched);
     _redecorateQueued();
+  }
+
+  // Rows that can be queued now: in the library and not held by the Plex
+  // lock (the same rule Add all uses).
+  function _plPlayableCount() {
+    return (_plRows || []).filter(r => r.track_id && !_plexLocked(r)).length;
+  }
+
+  function _plOnlyPref() {
+    try { const v = JSON.parse(localStorage.getItem(_PL_ONLY_KEY)); return typeof v === 'boolean' ? v : null; }
+    catch { return null; }
+  }
+
+  // Applied once, when matching is done: the device's remembered choice, else
+  // on when fewer than half the rows can play. A list that finished matching
+  // while the person was past its first screen shows every row until their
+  // next visit, so nothing collapses under their thumb. No toggle when every
+  // row can play, or when none can (all rows show with the none-in-library line).
+  function _plStartFilter(host, matched) {
+    const playable = _plPlayableCount();
+    const pref = _plOnlyPref();
+    const want = playable > 0 && playable < _plRows.length
+      && (pref !== null ? pref : playable * 2 < _plRows.length);
+    const keep = _plPlacing || (matched ? _plAnchorNow() : null);
+    if (!matched || _plWithinFirstScreen()) { _plOnly = want; host.classList.toggle('pl-only-lib', want); }
+    else if (want) _plOnlyDeferred = true;
+    _plPaintFilter();
+    if (keep) _plPlace(keep);
+    _plPlacing = null;
+  }
+
+  function _plApplyOnly(on, remember) {
+    _plOnly = on;
+    _plOnlyDeferred = null;
+    const host = document.querySelector('#playlist-list .pl-rows');
+    if (host) host.classList.toggle('pl-only-lib', on);
+    if (remember) _lsWrite(_PL_ONLY_KEY, on);
+    _plPaintFilter();
+  }
+
+  // The pill names what a tap does; the count line says how many rows it
+  // hides, and aria-pressed says whether the filter is on.
+  function _plPaintFilter() {
+    if (!_plSummaryEl || !_plRows) return;
+    const total = _plRows.length;
+    const playable = _plPlayableCount();
+    const hiddenEl = _plSummaryEl.querySelector('.pl-hidden');
+    if (hiddenEl) hiddenEl.textContent = _plOnly ? ` \u00b7 ${(total - playable).toLocaleString()} hidden` : '';
+    const slot = _plSummaryEl.querySelector('.pl-filter-slot');
+    if (!slot) return;
+    if (!(playable > 0 && playable < total)) { slot.innerHTML = ''; return; }
+    let pill = slot.querySelector('.pl-only');
+    if (!pill) {
+      pill = document.createElement('button');
+      pill.type = 'button';
+      pill.className = 'pl-only jp-pill';
+      pill.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const keep = _plAnchorNow();
+        _plApplyOnly(!_plOnly, true);
+        if (keep) _plPlace(keep);
+      });
+      slot.appendChild(pill);
+    }
+    pill.textContent = _plOnly ? 'Show all' : 'Only in library';
+    pill.setAttribute('aria-pressed', _plOnly ? 'true' : 'false');
+  }
+
+  // How far the list has scrolled, against one screen of its scroller.
+  function _plWithinFirstScreen() {
+    const el = document.getElementById('playlist-list');
+    const owner = _scrollOwner(el);
+    if (!el || !owner) return true;
+    const scrolled = owner === el ? el.scrollTop
+      : owner.getBoundingClientRect().top - el.getBoundingClientRect().top;
+    return scrolled < (owner.clientHeight || Infinity);
+  }
+
+  function _plRowEls() { return document.querySelectorAll('#playlist-list .pl-rows [data-pl-idx]'); }
+
+  // The top row in sight under the sticky header, and its offset from the
+  // scroller's top. A probe under the header finds it at once; the walk is
+  // the fallback when something else sits there (the card, the progress line).
+  function _plAnchorNow() {
+    const el = document.getElementById('playlist-list');
+    const owner = _scrollOwner(el);
+    if (!el || !owner || !_plShownRef) return null;
+    const top = owner.getBoundingClientRect().top;
+    const head = el.querySelector(':scope > .pl-sticky');
+    const line = head && !head.hidden ? Math.max(top, head.getBoundingClientRect().bottom) : top;
+    const host = el.querySelector('.pl-rows');
+    if (!host) return null;
+    const hb = host.getBoundingClientRect();
+    const hit = document.elementFromPoint(hb.left + hb.width / 2, line + 1);
+    let row = hit && hit.closest ? hit.closest('#playlist-list .pl-rows [data-pl-idx]') : null;
+    if (!row) {
+      for (const r of _plRowEls()) { const b = r.getBoundingClientRect(); if (b.height && b.bottom > line) { row = r; break; } }
+    }
+    if (!row) return null;
+    return { key: _plShownRef.key, loaded_at: _plShownRef.loaded_at, idx: +row.dataset.plIdx,
+      offset: row.getBoundingClientRect().top - top };
+  }
+
+  // Put a place back with an instant scrollTop write. A row the filter hides
+  // gives way to the nearest shown row. Returns false only while the row is
+  // not painted yet, so the caller can try again after the next paint.
+  function _plPlace(a) {
+    const el = document.getElementById('playlist-list');
+    const owner = _scrollOwner(el);
+    if (!a || !owner || !_plShownRef || a.key !== _plShownRef.key || a.loaded_at !== _plShownRef.loaded_at) return true;
+    const rows = _plRowEls();
+    if (a.idx >= rows.length) return false;
+    let row = null;
+    for (let d = 0; !row && d < rows.length; d++) {
+      const after = rows[a.idx + d], before = rows[a.idx - d];
+      if (after && after.getClientRects().length) row = after;
+      else if (before && before.getClientRects().length) row = before;
+    }
+    if (row) owner.scrollTop += row.getBoundingClientRect().top - owner.getBoundingClientRect().top - a.offset;
+    return true;
+  }
+
+  // Wired once, on the document in the capture phase, because the scroller
+  // differs by page and width (_scrollOwner resolves it). The active check is
+  // repeated inside the frame: a tab switch between the scroll and the frame
+  // must not overwrite a good place with the top of an emptied scroller.
+  function _plOnScroll() {
+    if (_plAnchorFrame) return;
+    const view = document.getElementById('playlist-view');
+    if (!view || !view.classList.contains('active')) return;
+    _plAnchorFrame = requestAnimationFrame(() => {
+      _plAnchorFrame = 0;
+      if (!view.classList.contains('active') || _plPlacing) return;
+      const a = _plAnchorNow();
+      if (a) _plAnchor = a;
+    });
+  }
+
+  // Coming back to the tab: a filter default held back while the person was
+  // deep in the list applies now, and the list returns to their row.
+  function _plReturnToPlace() {
+    if (_plOnlyDeferred) _plApplyOnly(true, false);
+    _plPlace(_plAnchor);
+  }
+
+  // ＋ Load and Escape open and close the card in place. Opening shows the
+  // card under the sticky header and remembers the row the person was on;
+  // closing puts that row back (or, if they scrolled on past the card, keeps
+  // the row now in sight). Focus moves without scrolling.
+  function _plSetCardOpen(open) {
+    const el = document.getElementById('playlist-list');
+    const card = el && el.querySelector('.pl-intake');
+    if (!card || card.hidden === !open) return;
+    const add = el.querySelector('.pl-add');
+    const owner = _scrollOwner(el);
+    const head = el.querySelector(':scope > .pl-sticky');
+    const line = () => Math.max(owner.getBoundingClientRect().top,
+      head && !head.hidden ? head.getBoundingClientRect().bottom : -Infinity);
+    if (open) {
+      _plCardReturn = _plAnchorNow();
+      card.hidden = false;
+      if (owner) {
+        const gap = card.getBoundingClientRect().top - line();
+        if (gap < 0) owner.scrollTop += gap;
+      }
+      const f = card.querySelector('input[type=file]');
+      if (f) f.focus({ preventScroll: true });
+    } else {
+      const hadFocus = card.contains(document.activeElement);
+      const keep = (owner && card.getBoundingClientRect().bottom > line() && _plCardReturn) || _plAnchorNow();
+      _plCardReturn = null;
+      card.hidden = true;
+      if (keep) _plPlace(keep);
+      if (hadFocus && add) add.focus({ preventScroll: true });
+    }
+    if (add) add.setAttribute('aria-expanded', open ? 'true' : 'false');
   }
 
   function _plPickerRow(lists, shownKey) {
@@ -4435,7 +4716,10 @@
     const row = createSortControl({
       id: 'pl-picker', label: 'Playlist:', ariaLabel: 'Playlist: ' + shownName,
       options: opts, value: shownKey, wrapLabels: true,
-      onChange: (k) => { _playlistStore.setShown(k); renderPlaylistTab(); },
+      onChange: (k) => {
+        _playlistStore.setShown(k);
+        if (!_plShownRef || _plShownRef.key !== k) renderPlaylistTab();   // re-picking the shown one leaves the list be
+      },
     });
     row.classList.add('pl-picker');
     // Long YouTube titles are cut short in the trigger; the full name on hover.
@@ -4450,18 +4734,19 @@
     add.addEventListener('click', (e) => {
       e.stopPropagation();
       const card = document.querySelector('#playlist-list .pl-intake');
-      if (!card) return;
-      card.hidden = !card.hidden;
-      add.setAttribute('aria-expanded', card.hidden ? 'false' : 'true');
-      if (!card.hidden) { const f = card.querySelector('input[type=file]'); if (f) f.focus(); }
+      if (card) _plSetCardOpen(card.hidden);
     });
     row.appendChild(add);
     return row;
   }
 
-  function _plPaintRows(target, list) {
+  function _plPaintRows(target, list, from) {
     const frag = document.createDocumentFragment();
-    list.forEach(r => frag.appendChild(_playlistRow(r)));
+    list.forEach((r, i) => {
+      const row = _playlistRow(r);
+      row.dataset.plIdx = String((from || 0) + i);
+      frag.appendChild(row);
+    });
     target.appendChild(frag);
   }
 
@@ -4480,6 +4765,18 @@
     head.insertBefore(fresh, head.firstChild);
   }
 
+  // Another browser tab changed this device's playlists (wired in
+  // mountBrowser): refresh the picker. The view re-renders only when the
+  // playlist this tab shows is gone, or when this tab had none and one has
+  // arrived.
+  function _plOnStorage(e) {
+    if (!_plRendered || (e.key !== _PL_KEY && e.key !== null)) return;
+    const lists = _playlistStore.load();
+    const k = _playlistStore.shown();
+    if (lists.some(p => p.key === k) || (!k && !lists.length)) _plRefreshPicker();
+    else renderPlaylistTab();
+  }
+
   // Remove a loaded playlist from the device with an undo. Removing the shown
   // one shows the next (or the intake state when none remain); removing another
   // only refreshes the picker. A second removal replaces the pending toast.
@@ -4487,6 +4784,7 @@
     const wasShown = _playlistStore.resolve().shownKey === key;
     const taken = _playlistStore.remove(key);
     if (!taken) return;
+    _plIntent++;
     // The repaint replaces the picker (and the focused trigger with it), so a
     // keyboard removal moves focus on deliberately: to the Undo button, else to
     // the new picker trigger, else to the file input the tab falls back to. The
@@ -4496,16 +4794,16 @@
     const repaint = () => { if (wasShown) renderPlaylistTab(); else _plRefreshPicker(); };
     repaint();
     _plUndoKey = key;
-    const undo = _plActionToast(`Removed “${taken.entry.name}”`, 'Undo', () => {
+    const undo = _plToast(`Removed “${taken.entry.name}”`, { undo: () => {
       _plUndoKey = null;
       const { restored, evicted } = _playlistStore.restore(taken.entry, taken.index);
       if (!restored) return;   // a newer upload of the same name is already here
       if (wasShown) _playlistStore.setShown(key);
       repaint();
-      if (evicted.length) _config.toast(_plEvictedMsg(evicted));
+      if (evicted.length) _plToast(_plEvictedMsg(evicted));
       const t = document.querySelector('.pl-picker .jp-sortctl-trigger');
       if (t) t.focus();
-    });
+    } });
     if (fromKeyboard) {
       const next = undo || document.querySelector('.pl-picker .jp-sortctl-trigger')
         || document.querySelector('#playlist-list .pl-intake input[type=file]');
@@ -4516,19 +4814,19 @@
   function _plIntakeCard(open) {
     const card = document.createElement('div');
     card.className = 'pl-intake';
-    card.hidden = !open;
+    card.hidden = !(open || _plChooser);
     card.innerHTML = '<div class="pl-intake-title">Load a playlist</div>'
       + '<p class="pl-guide pl-lead">' + (_config.youtubeLinks ? _PL_LEAD_BOTH : _PL_LEAD) + '</p>'
-      + '<label class="pl-file"><input type="file" accept=".csv,.json,text/csv,application/json">'
-      + '<span class="pl-file-btn">Load playlist file</span></label>'
+      + '<label class="pl-file"><input type="file" accept=".csv,.json,.zip,text/csv,application/json,application/zip">'
+      + '<span class="pl-file-btn jp-action-wide">Load playlist file</span></label>'
       + '<form class="pl-link"' + (_config.youtubeLinks ? '' : ' hidden') + '>'
       + '<label class="pl-guide" for="pl-link-input">Or paste a YouTube playlist link</label>'
-      + '<div class="pl-link-row"><input id="pl-link-input" class="pl-link-input" type="text" inputmode="url"'
+      + '<div class="pl-link-row"><input id="pl-link-input" class="pl-link-input jp-field" type="text" inputmode="url"'
       + ' autocomplete="off" autocapitalize="off" spellcheck="false" aria-describedby="pl-msg"'
       + ' placeholder="youtube.com/playlist?list=…">'
       + '<button type="submit" class="pl-link-load jp-pill">Load link</button></div></form>'
       + '<div class="pl-msg" id="pl-msg" role="status" aria-live="polite"></div>'
-      + '<details class="pl-how"><summary>How do I get an export?</summary>'
+      + '<details class="pl-how settings-disclosure"><summary>How do I get an export?</summary>'
       + '<p class="pl-guide"><b>Exportify</b> (exportify.net) on your phone: sign in, pick the playlist, tap Export, then upload the CSV here.</p>'
       + '<p class="pl-guide"><b>Spotify’s data download</b> (Account → Privacy → Download your data) arrives by email in a few days; upload its Playlist1.json.</p>'
       + '</details>'
@@ -4545,16 +4843,33 @@
       const text = form.querySelector('.pl-link-input').value.trim();
       if (!text) return;
       if (!_plYouTubeLinkIn(text) && _PL_URL_IN_TEXT.test(text)) { _plApplyLinkGuide(card); return; }
+      if (!_plYouTubeLinkIn(text) && _PL_SPOTIFY_ITEM_IN_TEXT.test(text)) { _plApplyLinkGuide(card); return; }
       _plRestoreLead(card);   // an earlier Spotify or no-key line no longer applies
       _plLoadLink(text, card, true);
     });
+    // Painted from module state, because a render rebuilds the card: a read
+    // still running keeps "Reading…" and the serial Load button, and an open
+    // chooser comes back with its marks.
+    if (_plReading.size) {
+      card.querySelector('.pl-msg').textContent = _PL_YT_READING;
+      card.querySelector('.pl-link-load').disabled = true;
+    }
+    // A link typed while the last read ran comes back in the field, with the
+    // card open, waiting for its tap; from here the field holds it.
+    if (_plHeldLink) {
+      const field = card.querySelector('.pl-link-input');
+      if (field) field.value = _plHeldLink;
+      card.hidden = false;
+      _plHeldLink = '';
+    }
+    if (_plChooser) _plPaintChooser(card);
     return card;
   }
 
   // The identifier in a pasted link, read here only to name the loading row
   // and to ignore a second paste of a playlist that is already loading.
   function _plYouTubeId(link) {
-    const m = /[?&]list=([A-Za-z0-9_-]+)/.exec(link || '');
+    const m = _PL_YT_LIST_ID.exec(link || '');
     return m ? m[1] : '';
   }
 
@@ -4585,34 +4900,48 @@
     const id = _plYouTubeId(link);
     const loadKey = 'loading:yt:' + id;
     if (id && _plLoading.has(loadKey)) return;
+    // Bumped after the dedupe, so pasting one link twice does not make the
+    // first read stale.
+    const intent = ++_plIntent;
     const stored = id ? _playlistStore.load().find(p => p.key === _playlistStore.keyForSource(id)) : null;
+    const token = {};
+    _plReading.add(token);
     let live = card;
-    const setBusy = (busy) => {
+    // The Load field is serial: it stays disabled while any read runs, and a
+    // link typed meanwhile waits in the field for one tap.
+    const setBusy = () => {
       const b = live.querySelector('.pl-link-load');
-      if (b) b.disabled = busy;
+      if (b) b.disabled = _plReading.size > 0;
     };
     const msg0 = live.querySelector('.pl-msg');
     msg0.classList.remove('pl-msg-err');
     msg0.textContent = _PL_YT_READING;
     if (id) { _plLoading.set(loadKey, stored ? stored.name : 'YouTube playlist'); _plRefreshPicker(); }
-    setBusy(true);
+    setBusy();
     let status = 0, body = null;
     try { [status, body] = await _api('POST', '/api/playlist/youtube', { url: link }); }
     catch (_) { status = 0; body = null; }
+    _plReading.delete(token);
     if (id) { _plLoading.delete(loadKey); _plRefreshPicker(); }
     // The card may have been rebuilt while the read ran (an upload landed).
     live = document.querySelector('#playlist-list .pl-intake') || card;
-    setBusy(false);
+    setBusy();
+    const current = intent === _plIntent;
+    const msg = live.querySelector('.pl-msg');
     if (status !== 200 || !body || !Array.isArray(body.playlists) || !body.playlists.length) {
-      const d = body && body.detail;
-      const msg = live.querySelector('.pl-msg');
+      const d = _plDetail(body);
+      if (status === 403 && d && d.category === 'playlist_hidden') { _plAnnounceTabOff(d.message); _plHiddenByServer(); return; }
+      const adminText = _config.authMode === 'admin' && d && _PL_YT_ADMIN_MESSAGES[d.category];
+      const text = adminText || (d && d.message) || (status === 0 ? _PL_NO_REACH : _PL_JUKEBOX_LINK);
+      if (!current) {
+        // The person has moved on: the failure is announced, not put in place.
+        _plIdleMsg(msg);
+        _plLateToast(d && d.category === 'no_key' ? _plNoKeyText() : `YouTube link: ${text}`);
+        return;
+      }
       if (d && d.category === 'no_key') { msg.textContent = ''; _plApplyLinkGuide(live, _plNoKeyText()); return; }
       msg.classList.add('pl-msg-err');
-      const adminText = _config.authMode === 'admin' && d && _PL_YT_ADMIN_MESSAGES[d.category];
-      if (adminText) msg.textContent = adminText;
-      else if (d && d.message) msg.textContent = d.message;
-      else if (status === 0) msg.textContent = 'Couldn’t reach the jukebox. Check the connection and try again.';
-      else msg.textContent = 'YouTube could not be reached, try again in a minute.';
+      msg.textContent = text;
       // A paste from the field keeps focus there (the phone keyboard stays up
       // and the message is announced through aria-describedby); a link handed
       // over from the search box moves focus to the message, as uploads do.
@@ -4621,10 +4950,34 @@
       else { msg.tabIndex = -1; msg.focus(); }
       return;
     }
-    live.querySelector('.pl-msg').textContent = '';
+    _plIdleMsg(msg);
     const field = live.querySelector('.pl-link-input');
+    // A different link typed while this read ran is the person's next one.
+    // The render a current result makes rebuilds the card, so it is carried
+    // across; the link that just loaded is cleared.
+    const typed = field ? field.value.trim() : '';
+    _plHeldLink = current && typed !== link.trim() ? typed : '';
     if (field && field.value.trim() === link.trim()) field.value = '';
-    _plLoadParsed(body.playlists[0]);
+    _plLoadParsed(Object.assign(body.playlists[0], { intent }));
+  }
+
+  // "Reading the YouTube playlist…" stays while any read is still running.
+  function _plIdleMsg(msg) {
+    if (msg && !_plReading.size && msg.textContent === _PL_YT_READING) msg.textContent = '';
+  }
+
+  // The server's own refusal, when the body carries one: a detail with our
+  // category. A proxy's error page, a server fault or a validation list is
+  // not one, and is reported as the jukebox having a problem.
+  function _plDetail(body) {
+    const d = body && body.detail;
+    return d && typeof d === 'object' && typeof d.category === 'string' ? d : null;
+  }
+
+  // A result that lands after the person moved on is announced rather than
+  // shown in place, and not at all while the host has the tab hidden.
+  function _plLateToast(text, opts) {
+    if (_plTabReachable()) _plToast(text, opts);
   }
 
   // The host stored or cleared the key since the card was built: show or hide
@@ -4639,11 +4992,11 @@
   }
 
   async function _plImportFile(file, card) {
+    const intent = ++_plIntent;
+    _plClearChooser();
     const msg = card.querySelector('.pl-msg');
     msg.classList.remove('pl-msg-err');
     msg.textContent = `Reading ${file.name}…`;
-    const chooser = card.querySelector('.pl-chooser');
-    chooser.hidden = true; chooser.innerHTML = '';
     const loadKey = 'loading:' + file.name;
     _plLoading.set(loadKey, file.name);
     _plRefreshPicker();
@@ -4657,22 +5010,41 @@
     } catch (_) { status = 0; body = null; }
     _plLoading.delete(loadKey);
     _plRefreshPicker();
+    // The card may have been rebuilt while the upload ran (a read landed).
+    const live = document.querySelector('#playlist-list .pl-intake') || card;
+    const m = live.querySelector('.pl-msg');
+    const current = intent === _plIntent;
     if (status !== 200 || !body || !Array.isArray(body.playlists) || !body.playlists.length) {
-      const d = body && body.detail;
-      msg.classList.add('pl-msg-err');
-      if (d && d.message) msg.textContent = d.message;
-      else if (status === 413) msg.textContent = 'That file is larger than the 2 MiB limit for a playlist export.';
-      else if (status === 0) msg.textContent = 'Couldn’t reach the jukebox. Check the connection and try again.';
-      else msg.textContent = 'Couldn’t read that file. Use an Exportify-style CSV or Spotify’s data-download JSON.';
-      const how = card.querySelector('.pl-how');
-      if (how) how.open = true;
-      msg.tabIndex = -1;
-      msg.focus();
+      const d = _plDetail(body);
+      if (status === 403 && d && d.category === 'playlist_hidden') { _plAnnounceTabOff(d.message); _plHiddenByServer(); return; }
+      const text = (d && d.message) || (status === 0 ? _PL_NO_REACH : _PL_JUKEBOX_FILE);
+      if (!current) {
+        if (m.textContent === `Reading ${file.name}…`) m.textContent = _plReading.size ? _PL_YT_READING : '';
+        _plLateToast(`${file.name}: ${text}`);
+        return;
+      }
+      m.classList.add('pl-msg-err');
+      m.textContent = text;
+      // Only the parser's own refusal is about the file, so only it opens the
+      // export steps.
+      const how = live.querySelector('.pl-how');
+      if (how && status === 400 && d) how.open = true;
+      m.tabIndex = -1;
+      m.focus();
       return;
     }
-    msg.textContent = '';
-    if (body.playlists.length > 1) { _plShowChooser(card, body.playlists); return; }
-    _plLoadParsed(body.playlists[0]);
+    if (m.textContent === `Reading ${file.name}…`) m.textContent = _plReading.size ? _PL_YT_READING : '';
+    if (body.playlists.length > 1) {
+      // A file the person has moved on from does not reopen the card with
+      // its chooser; it is announced, as a late single playlist is.
+      if (!current || !_plTabReachable()) {
+        _plLateToast(`${file.name} holds ${body.playlists.length} playlists. Load it again to choose one.`);
+        return;
+      }
+      _plShowChooser(live, body.playlists);
+      return;
+    }
+    _plLoadParsed(Object.assign(body.playlists[0], { intent }));
   }
 
   // The ten-playlist cap evicts the oldest; the guest is told which one went.
@@ -4692,38 +5064,134 @@
     const youtubeId = p.source === 'youtube' ? p.source_id : null;
     const storeKey = _playlistStore.keyForSource(youtubeId) || _playlistStore.keyFor(p.name);
     const replacing = _playlistStore.load().some(x => x.key === storeKey);
-    const { key, evicted } = _playlistStore.save(p.name, entries, p.truncated, youtubeId);
-    if (replacing && youtubeId) _config.toast(`Updated “${p.name}”`);
-    else if (replacing) _config.toast(`Replaced the earlier “${p.name}”`);
-    else if (evicted.length) _config.toast(_plEvictedMsg(evicted));
-    else if (_plUndoKey === key) _config.toast(`Loaded “${p.name}”`);   // supersedes the pending Undo
+    // A read or upload carries the intent it started under; when another load
+    // action has happened since, its result is stored and offered with Show
+    // but does not take over the view. A chooser pick carries none: it is the
+    // newest action.
+    const late = p.intent != null && p.intent !== _plIntent;
+    const saved = _playlistStore.save(p.name, entries, p.truncated, youtubeId);
+    if (!saved.ok) { _plNotKept(p.name, late); return null; }
+    const { key, evicted } = saved;
+    if (late) {
+      _plLateToast(`Loaded “${p.name}”`, { action: { label: 'Show', onAction: () => {
+        _playlistStore.setShown(key);
+        renderPlaylistTab();
+        _showPane('playlist-view');
+      } } });
+      if (evicted.length) _plLateToast(_plEvictedMsg(evicted));
+      _plRefreshPicker();
+      return saved;
+    }
+    if (replacing && youtubeId) _plToast(`Updated “${p.name}”`);
+    else if (replacing) _plToast(`Replaced the earlier “${p.name}”`);
+    else if (evicted.length) _plToast(_plEvictedMsg(evicted));
+    else if (_plUndoKey === key) _plToast(`Loaded “${p.name}”`, { urgent: true });   // supersedes the pending Undo
     _plUndoKey = null;
     _playlistStore.setShown(key);
     // Stored either way; painted whenever the view has rendered, visible or
     // not — the container is private and persistent, so an upload that lands
     // after the guest switched tabs is waiting for them when they come back.
     if (_plRendered) renderPlaylistTab();
+    return saved;
   }
 
+  // The device store is full even without the match cache: the person is told
+  // the playlist could not be kept, in the card when this load is still the
+  // current one (the card stays open), else in a toast.
+  function _plNotKept(name, late) {
+    const text = `Couldn’t keep “${name}” — this device’s storage is full. Remove a playlist and try again.`;
+    const card = document.querySelector('#playlist-list .pl-intake');
+    if (late || !card) { _plLateToast(text); return; }
+    const msg = card.querySelector('.pl-msg');
+    msg.classList.add('pl-msg-err');
+    msg.textContent = text;
+    card.hidden = false;
+    const addBtn = document.querySelector('#playlist-list .pl-add');
+    if (addBtn) addBtn.setAttribute('aria-expanded', 'true');
+    msg.tabIndex = -1;
+    msg.focus();
+  }
+
+  // A file holding several playlists. The chooser stays open after a pick, so
+  // several load from one upload. Its state lives here because a render
+  // rebuilds the card; _plIntakeCard repaints it and keeps the card open.
   function _plShowChooser(card, lists) {
+    _plChooser = { lists, picked: new Map() };
+    card.hidden = false;
+    const addBtn = document.querySelector('#playlist-list .pl-add');
+    if (addBtn) addBtn.setAttribute('aria-expanded', 'true');
+    _plPaintChooser(card);
+  }
+
+  function _plPaintChooser(card, focusIndex) {
     const ch = card.querySelector('.pl-chooser');
+    if (!ch || !_plChooser) return;
+    const { lists, picked } = _plChooser;
+    const stored = _playlistStore.load();
+    // A mark holds only while the copy this chooser stored is still on the
+    // device, so a later pick that evicted an earlier one clears its mark.
+    const kept = (i) => {
+      const s = picked.get(i);
+      return !!s && stored.some(p => p.key === s.key && p.loaded_at === s.loaded_at);
+    };
     ch.hidden = false;
-    ch.innerHTML = '<div class="pl-chooser-title">This file holds several playlists. Pick one to load:</div>';
-    lists.forEach(p => {
+    ch.innerHTML = '<div class="pl-chooser-title">This file holds several playlists. Pick the ones to load:</div>'
+      + '<div class="pl-choices"></div>';
+    const list = ch.querySelector('.pl-choices');
+    lists.forEach((p, i) => {
       const b = document.createElement('button');
       b.type = 'button';
       b.className = 'pl-choice';
+      b.dataset.i = String(i);
       const n = (p.entries || []).length;
-      b.innerHTML = `<span>${_esc(p.name)}</span><small>${n} track${n === 1 ? '' : 's'}</small>`;
-      b.addEventListener('click', () => _plLoadParsed(p));
-      ch.appendChild(b);
+      const loaded = kept(i);
+      if (loaded) b.classList.add('pl-choice-loaded');
+      b.innerHTML = `<span>${_esc(p.name)}</span><small>${loaded ? 'Loaded · ' : ''}${n} track${n === 1 ? '' : 's'}</small>`;
+      b.addEventListener('click', () => _plPickChoice(i));
+      list.appendChild(b);
     });
+    const close = () => {
+      _plClearChooser();
+      const f = card.querySelector('input[type=file]');
+      if (f) f.focus();
+    };
     const cancel = document.createElement('button');
     cancel.type = 'button';
-    cancel.className = 'pl-cancel';
+    cancel.className = 'pl-cancel jp-pill';
     cancel.textContent = 'Cancel';
-    cancel.addEventListener('click', () => { ch.hidden = true; ch.innerHTML = ''; });
+    cancel.addEventListener('click', close);
     ch.appendChild(cancel);
+    // Escape inside the chooser closes it before anything else on the card.
+    ch.onkeydown = (e) => { if (e.key === 'Escape') { e.stopPropagation(); close(); } };
+    if (focusIndex != null) {
+      const f = list.querySelector(`[data-i="${focusIndex}"]`);
+      if (f) f.focus({ preventScroll: true });   // a pick leaves the list where it was
+    }
+  }
+
+  // Picking an entry this chooser already stored only shows it; a pick that
+  // cannot be stored marks nothing and leaves the view as it was.
+  function _plPickChoice(i) {
+    const ch = _plChooser;
+    if (!ch) return;
+    _plIntent++;
+    const s = ch.picked.get(i);
+    const stillThere = !!s && _playlistStore.load().some(p => p.key === s.key && p.loaded_at === s.loaded_at);
+    if (stillThere) { _playlistStore.setShown(s.key); renderPlaylistTab(); }
+    else {
+      const saved = _plLoadParsed(ch.lists[i]);
+      if (saved) ch.picked.set(i, { key: saved.key, loaded_at: saved.loaded_at });
+    }
+    const card = document.querySelector('#playlist-list .pl-intake');
+    if (card && _plChooser === ch) _plPaintChooser(card, i);
+  }
+
+  // Closes the chooser: Cancel, Escape inside it, a new upload, or the
+  // Playlist tab being hidden.
+  function _plClearChooser() {
+    _plChooser = null;
+    const ch = document.querySelector('#playlist-list .pl-chooser');
+    if (ch) { ch.hidden = true; ch.innerHTML = ''; ch.onkeydown = null; }
   }
 
   // Exact and probable rows are ordinary track rows (tap queues, kebab
@@ -4769,19 +5237,27 @@
     return row;
   }
 
-  // Unavailable: stays in position, readable, dimmed, no track id, no click
-  // handler, a plain "Not in library" label where the kebab sits. Carries
-  // aria-disabled so assistive tech knows it will not queue.
+  // Unavailable: stays in position, readable, dimmed, no track id, with its
+  // state where the kebab sits. "Not in library" is a button that searches
+  // the library for the row (the matcher can miss); a video removed from
+  // YouTube has nothing to search for and carries aria-disabled instead.
   function _playlistUnavailableRow(r) {
-    const row = document.createElement('div');
-    row.className = 'list-item track-row pl-unavailable';
-    row.setAttribute('aria-disabled', 'true');
     const dur = r.duration_ms ? _formatDuration(r.duration_ms) : '';
     const title = r.entry_title || r.title || 'Untitled';
+    const who = r.entry_artist || r.artist || '';
     // A video taken down or made private on YouTube says so; it has nothing
     // to do with the library.
-    const removed = !(r.entry_artist || r.artist) && /^(deleted|private) video$/i.test(title);
-    const artist = r.entry_artist || r.artist || 'Unknown artist';
+    const removed = !who && /^(deleted|private) video$/i.test(title);
+    const row = document.createElement(removed ? 'div' : 'button');
+    row.className = 'list-item track-row pl-unavailable';
+    if (removed) row.setAttribute('aria-disabled', 'true');
+    else {
+      row.type = 'button';
+      row.classList.add('pl-miss');
+      row.setAttribute('aria-label', `Search the library for ${title}${who ? ` by ${who}` : ''}`);
+      row.addEventListener('click', (e) => _plSearchFor(r.entry_title || r.title || '', who, e.detail === 0));
+    }
+    const artist = who || 'Unknown artist';
     const sub = removed
       ? (/^private/i.test(title) ? 'Made private on YouTube' : 'Removed from YouTube')
       : `${_esc(artist)}${r.album ? ' — ' + _esc(r.album) : ''}${dur ? ' · ' + dur : ''}`;
@@ -4791,16 +5267,38 @@
     return row;
   }
 
+  // Hand a title and artist to the search box and run it the way typing
+  // does: the input event drives the same debounce and search. Focus follows
+  // only a keyboard press, so a tap does not raise a phone keyboard.
+  function _plSearchFor(title, artist, fromKeyboard) {
+    const input = document.getElementById('search-input');
+    if (!input) return;
+    _showPane('search-view');
+    input.value = [title, artist].filter(Boolean).join(' ');
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    if (fromKeyboard) input.focus({ preventScroll: true });
+  }
+
+  // More than this many tracks asks first.
+  const _PL_CONFIRM_OVER = 25;
+  let _plPendingIds = [];         // what the Add button would add right now; Confirm re-reads it
+
   function _playlistRedecorateBulk() {
+    _plPendingIds = [];
+    if (!_plBulkAllowed()) { _plCloseConfirm(); }
     if (!_plSummaryEl || !_plRows) return;
     const slot = _plSummaryEl.querySelector('.pl-bulk-slot');
     if (!slot) return;
+    const hadFocus = _plSummaryEl.contains(document.activeElement);
     slot.innerHTML = '';
-    if (!_plBulkAllowed()) return;
+    if (!_plBulkAllowed()) { if (hadFocus) _plFocusBulk(null); return; }
     // Distinct tracks (two playlist rows can resolve to one track), minus what
     // is queued or playing right now.
-    const playable = [...new Set(_plRows.filter(r => r.track_id && !_plexLocked(r)).map(r => r.track_id))];
+    const listed = _plRows.filter(r => r.track_id);
+    const usable = listed.filter(r => !_plexLocked(r));
+    const playable = [...new Set(usable.map(r => r.track_id))];
     const pending = playable.filter(id => !_queuedIds.has(id) && id !== _nowPlayingId);
+    _plPendingIds = pending;
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.className = 'pl-addall jp-pill jp-pill-accent';
@@ -4810,47 +5308,132 @@
     else { btn.textContent = `Add ${pending.length.toLocaleString()}/${_plRows.length.toLocaleString()} tracks`; btn.disabled = false; }
     btn.addEventListener('click', (e) => {
       e.stopPropagation();
-      _playlistAddAll(btn, pending);
+      // A large batch asks first, in the same in-app sheet the kebab menus use.
+      // Its one item only adds the batch.
+      if (pending.length > _PL_CONFIRM_OVER) {
+        _openSheet([{ label: `Add ${pending.length.toLocaleString()} tracks to the queue`, action: _plConfirmAddAll }], btn);
+      } else _playlistAddAll(btn, pending);
     });
     slot.appendChild(btn);
+    // The summary counts every row found in the library; when the button adds
+    // fewer, say why beside it. With nothing left to add the button already
+    // says so, and a skip note there would read as a refusal.
+    if (!_plAddAllBusy && pending.length > 0 && pending.length < listed.length) {
+      const why = [];
+      const n = (k) => k.toLocaleString();
+      const queued = playable.filter(id => _queuedIds.has(id)).length;
+      const playing = playable.includes(_nowPlayingId) && !_queuedIds.has(_nowPlayingId) ? 1 : 0;
+      if (queued) why.push(`${n(queued)} already queued`);
+      if (usable.length > playable.length) why.push(`${n(usable.length - playable.length)} repeated in the playlist`);
+      if (playing) why.push('1 playing now');
+      if (listed.length > usable.length) why.push(`${n(listed.length - usable.length)} unavailable on this output`);
+      const note = document.createElement('span');
+      note.className = 'pl-why pl-cut';
+      note.textContent = 'Skips ' + why.join(' · ');
+      btn.title = note.textContent;   // a landscape phone hides the note to keep the header on one line
+      slot.appendChild(note);
+    }
+    if (hadFocus) _plFocusBulk(btn);
   }
 
-  async function _playlistAddAll(btn, ids) {
+  // Keyboard focus follows the Add button: on it while it can be pressed, else
+  // on the summary line, so a rebuild or a disable never drops focus to the page.
+  function _plFocusBulk(btn) {
+    if (btn && !btn.disabled && btn.isConnected) { btn.focus(); return; }
+    if (!_plSummaryEl) return;
+    _plSummaryEl.tabIndex = -1;
+    _plSummaryEl.focus();
+  }
+
+  // Confirm on the large-batch sheet. The queue may have moved while the sheet
+  // was open, so recount on the live button and re-check what could have
+  // changed. Whatever is left is added with no second prompt, at any size.
+  function _plConfirmAddAll() {
+    if (!_plBulkAllowed() || !_plTabReachable() || !_plSummaryEl) return;
+    if (_config.isLocked && _config.isLocked()) { _plToast('Queuing is paused by the host', { urgent: true }); return; }
+    _playlistRedecorateBulk();
+    const btn = _plSummaryEl.querySelector('.pl-addall');
+    if (!btn || !_plPendingIds.length) { _plToast('Already queued', { urgent: true }); _plFocusBulk(btn); return; }
+    _playlistAddAll(btn, _plPendingIds, true);
+  }
+
+  // The confirm sheet is the one whose trigger is the Add button. Hiding the
+  // tab or turning bulk add off closes it; any other sheet stays.
+  function _plCloseConfirm() {
+    if (!_overflowMenu || !_overflowMenu.classList.contains('visible')) return;
+    if (_overflowTrigger && _overflowTrigger.classList && _overflowTrigger.classList.contains('pl-addall')) hideOverflowMenu();
+  }
+
+  // The host's page passes no reserver; its batches still carry a token so the
+  // queue can group them. getRandomValues works on plain-http LAN installs.
+  // With no crypto at all the batch is simply sent without a token.
+  function _plMintToken() {
+    try {
+      const a = new Uint8Array(16);
+      crypto.getRandomValues(a);
+      return Array.from(a, (b) => b.toString(16).padStart(2, '0')).join('');
+    } catch (_) { return null; }
+  }
+
+  // refocus: the press came from the confirm sheet, which took focus away.
+  async function _playlistAddAll(btn, ids, refocus) {
     if (_plAddAllBusy || btn.disabled || !ids.length) return;
-    if (_config.isLocked && _config.isLocked()) { _config.toast('Queuing is paused by the host'); return; }
-    _plAddAllBusy = true;
-    btn.disabled = true;
+    if (_config.isLocked && _config.isLocked()) { _plToast('Queuing is paused by the host', { urgent: true }); return; }
     const endpoint = _config.authMode === 'admin' ? '/admin/queue/batch' : '/api/queue/batch';
     // Ownership token reserved and persisted by the page BEFORE the request
     // (the Surprise Me contract), so rows from a batch whose response is
-    // lost stay removable. Admin passes no reserver and sends none.
+    // lost stay removable. The host's page passes no reserver; the module
+    // mints one so the queue still shows the batch as one group.
     const body = { track_ids: ids };
-    const token = _config.reserveOwnerToken ? _config.reserveOwnerToken() : null;
+    const token = _config.reserveOwnerToken ? _config.reserveOwnerToken() : _plMintToken();
     if (token) body.owner_token = token;
+    // The button reads Adding… while the request runs.
+    _plAddAllBusy = true;
+    _playlistRedecorateBulk();
+    if (refocus) _plFocusBulk(null);
     let status = 0, data = null;
     try { [status, data] = await _api('POST', endpoint, body); }
     catch (_) { status = 0; data = null; }
     finally { _plAddAllBusy = false; }
-    if (status === 423) _config.toast('Queuing is paused by the host');
+    if (status === 423) _plToast('Queuing is paused by the host', { urgent: true });
+    else if (status === 403 && data && data.detail === 'playlist_hidden') _plHiddenByServer();
     else if (status === 403 && data && data.detail === 'bulk_add_disabled') {
-      _config.toast('The host turned off adding a whole playlist');
+      _plToast('The host turned off adding a whole playlist', { urgent: true });
       _config.guestBulkAdd = false;
     }
-    else if (status === 409 && data && data.detail === 'output_source_lock') _config.toast(_SOURCE_LOCK_MSG);
+    else if (status === 409 && data && data.detail === 'output_source_lock') _plToast(_SOURCE_LOCK_MSG, { urgent: true });
     else if (status === 200 && data) {
       const entries = data.entries || [];
       entries.forEach(en => { if (en.track_id) _queuedIds.add(en.track_id); });
-      _plJustAdded = data.tracks_added || 0;
+      const added = data.tracks_added || 0;
+      _plJustAdded = added;
       _redecorateQueued();
-      const parts = [`Added ${data.tracks_added} of ${ids.length}`];
-      if (data.skipped_full) parts.push('the queue is full');
-      if (data.tracks_filtered) parts.push(`${data.tracks_filtered} unavailable on this output`);
-      _config.toast(parts.join(' — '));
-      _announceQueue(`Added ${data.tracks_added} track${data.tracks_added === 1 ? '' : 's'} to the queue`);
+      const why = [];
+      if (data.skipped_queued) why.push(`${data.skipped_queued} already queued`);
+      if (data.skipped_missing) why.push(`${data.skipped_missing} no longer in the library`);
+      if (data.tracks_filtered) why.push(`${data.tracks_filtered} unavailable on this output`);
+      if (data.skipped_full) why.push(`${data.skipped_full} didn’t fit: the queue is full`);
+      const text = `Added ${added} of ${ids.length}` + (why.length ? ` — ${why.join(', ')}` : '');
+      _plToast(text, entries.length ? { undo: () => _plUndoBatch(entries) } : { urgent: true });
+      _announceQueue(`Added ${added} track${added === 1 ? '' : 's'} to the queue`);
       if (entries.length && _config.onQueued) _config.onQueued({ entries });
     }
-    else _config.toast('Failed to add tracks');
+    else _plToast('Failed to add tracks', { urgent: true });
     _playlistRedecorateBulk();
+  }
+
+  // Undo on an Add toast removes exactly that batch's entries, by entry and
+  // never by token. Entries that already played or were removed by hand are
+  // skipped by the server, and the result says so.
+  async function _plUndoBatch(entries) {
+    let status = 0, data = null;
+    try { [status, data] = await _api('POST', '/api/queue/undo', { entries }); }
+    catch (_) { status = 0; data = null; }
+    if (status !== 200 || !data) { _plToast('Could not undo', { urgent: true }); return; }
+    const removed = data.removed || 0;
+    _plToast(removed === 0 ? 'Already gone'
+      : `Removed ${removed} track${removed === 1 ? '' : 's'} from the queue`
+        + (removed < entries.length ? ` — ${entries.length - removed} had already left the queue` : ''), { urgent: true });
   }
 
   // The link message replaces the card's lead sentence; the Spotify message
@@ -4910,9 +5493,18 @@
     _showPane('playlist-view');
   }
 
+  // Every link in the paste is scanned with a global copy of the pattern (the
+  // literal keeps its flagless form for the pins): a playlist link wins over a
+  // video link pasted before it; with no playlist link the first link routes.
   function _plYouTubeLinkIn(text) {
-    const m = _PL_YT_IN_TEXT.exec(text || '');
-    return m ? m[1] : null;
+    const first = _PL_YT_IN_TEXT.exec(text || '');
+    if (!first) return null;
+    const all = new RegExp(_PL_YT_IN_TEXT.source, 'gi');
+    let m;
+    while ((m = all.exec(text)) !== null) {
+      if (_plYouTubeId(m[1])) return m[1];
+    }
+    return first[1];
   }
 
   // Hidden for this viewer (the host's Playlist tab switch, guests only): the
@@ -4923,15 +5515,77 @@
     return !!tab && getComputedStyle(tab).display !== 'none';
   }
 
-  // One action toast for the module (neither page has one): a status line with
-  // a real button, about eight seconds, paused while hovered or focused, and
-  // replaced outright by the next call. Sits low and centred, clear of the
-  // docked gear and the micro-bar.
-  // The undo toast is the page's own toast with an action (one slot per page,
-  // bottom-centre on the guest page, bottom-right on admin): neither page has
-  // a second one. Returns the action button so a keyboard removal can focus it.
-  function _plActionToast(text, label, onAction) {
-    return _config.toast ? (_config.toast(text, { action: { label, onAction } }) || null) : null;
+  // Every Playlist tab toast goes through _plToast into the page's own toast
+  // (one slot per page: bottom-centre on the guest page, bottom-right on
+  // admin). An action ({ label, onAction }, or opts.undo for an Undo) holds it
+  // about eight seconds and fires once, even on a double tap. While an Undo is
+  // on screen an ordinary message waits until it goes, and messages that
+  // arrive together are joined into one toast; a new Undo or opts.urgent shows
+  // at once. A page-level toast (a queue error) can still replace an Undo; the
+  // queue's ✕ is the lasting way back. Returns the action button of a toast
+  // shown at once, so a keyboard removal can focus Undo.
+  let _plToastQueue = [];         // messages waiting for the slot
+  let _plUndoHost = null;         // the page's toast element while our Undo, or what replaced it, is up
+  let _plToastWatch = null;
+
+  function _plOnce(action) {
+    if (!action) return null;
+    let fired = false;
+    return { label: action.label, onAction: (...args) => {
+      if (fired) return;
+      fired = true;
+      action.onAction(...args);
+    } };
+  }
+
+  function _plToast(text, opts) {
+    const o = opts || {};
+    const action = _plOnce(o.undo ? { label: 'Undo', onAction: o.undo } : o.action);
+    if (o.undo) return _plShowToast(text, action, true);
+    if (o.urgent) {
+      // An urgent message takes anything still waiting with it.
+      const waiting = _plToastQueue;
+      _plToastQueue = [];
+      const carried = waiting.reduce((a, m) => m.action || a, null);
+      return _plShowToast(waiting.map(m => m.text).concat(text).join(' \u00b7 '), action || carried, false);
+    }
+    _plToastQueue.push({ text, action });
+    if (_plToastQueue.length === 1) queueMicrotask(_plFlushToasts);
+    return null;
+  }
+
+  function _plSlotBusy() {
+    if (_plUndoHost && _plUndoHost.classList.contains('show')) return true;
+    _plUndoHost = null;
+    return false;
+  }
+
+  function _plFlushToasts() {
+    if (!_plToastQueue.length) return;
+    if (_plSlotBusy()) { _plWatchSlot(); return; }
+    const batch = _plToastQueue;
+    _plToastQueue = [];
+    _plShowToast(batch.map(m => m.text).join(' \u00b7 '), batch.reduce((a, m) => m.action || a, null), false);
+  }
+
+  // Waits for the page's toast to hide (the Undo expired or was used, or the
+  // page toast that replaced it went), then shows what is waiting.
+  function _plWatchSlot() {
+    if (_plToastWatch || !_plUndoHost) return;
+    _plToastWatch = new MutationObserver(() => {
+      if (_plSlotBusy()) return;
+      _plToastWatch.disconnect();
+      _plToastWatch = null;
+      _plFlushToasts();
+    });
+    _plToastWatch.observe(_plUndoHost, { attributes: true, attributeFilter: ['class'] });
+  }
+
+  function _plShowToast(text, action, isUndo) {
+    if (!_config.toast) return null;
+    const btn = _config.toast(text, action ? { action: { label: action.label, onAction: action.onAction } } : undefined) || null;
+    _plUndoHost = isUndo && btn ? btn.parentElement : null;
+    return btn;
   }
 
   // The filter strip is a tablist on both pages: aria-selected follows .active.
@@ -4979,6 +5633,7 @@
       const ytRoutes = ytLink && (_plYouTubeId(ytLink) || e.inputType === 'insertFromPaste');
       if (ytRoutes && _plTabReachable()) { _playlistRouteLink(input, ytLink); return; }
       if (q && _PL_URL_IN_TEXT.test(q) && _plTabReachable()) { _playlistRouteLink(input); return; }
+      if (q && _PL_SPOTIFY_ITEM_IN_TEXT.test(q) && _plTabReachable()) { _playlistRouteLink(input); return; }
       if (!q) {
         // Input clear rebuilds the container outside renderSearchResults —
         // cancel any in-flight drill-in fetch so it can't append stale rows.
@@ -5870,10 +6525,13 @@
   // Hide toggleable tabs the admin turned off — for GUESTS only; the admin
   // always sees every facet (R15). The Highest Rated tab is double-gated on
   // ratings visibility (R12). Underlying data is untouched — only the entry
-  // point hides.
+  // point hides. The host can hide a tab live while a guest is on it: that
+  // guest moves to Search through the page's own tab button, so the page's
+  // view wiring runs and no pane is left showing under a tab that is gone.
   function _applyTabVisibility() {
     const admin = !!(_config && _config.authMode === 'admin');
     const facets = (_config && _config.facets) || {};
+    let activeHidden = false;
     Object.keys(_FACET_VIEW).forEach(facet => {
       const tab = document.querySelector(`#tabs [data-view="${_FACET_VIEW[facet]}"]`);
       if (!tab) return;
@@ -5882,8 +6540,51 @@
       let show = admin ? true
         : (facet === 'radio' ? facets.radio === true : facets[facet] !== false);
       if (facet === 'highestrated' && !_ratingVisibleToViewer()) show = false;
+      const wasShown = tab.style.display !== 'none';
       tab.style.display = show ? '' : 'none';
+      if (show) {
+        if (facet === 'playlist') _plOffAnnounced = false;
+        return;
+      }
+      if (tab.classList.contains('active')) activeHidden = true;
+      if (facet === 'playlist' && wasShown) _plOnTabHidden();
     });
+    if (activeHidden) _showPane('search-view');
+  }
+
+  // The Playlist tab just went hidden: drop whatever was waiting to show on it,
+  // so a link or guide request from the search box cannot surface if the host
+  // brings the tab back, and no stale status line is left on the card. Every
+  // open Playlist-tab surface (chooser, confirm sheet) closes here too.
+  function _plOnTabHidden() {
+    // A guest who was on the tab is told why they moved to Search. The first
+    // page load has rendered nothing, so it never says this.
+    const tab = document.querySelector('#tabs [data-view="playlist-view"]');
+    if (_plRendered && tab && tab.classList.contains('active')) _plAnnounceTabOff();
+    _plPendingLink = null;
+    _plHeldLink = '';
+    _plShowGuide = false;
+    const msg = document.querySelector('#playlist-list .pl-intake .pl-msg');
+    if (msg) { msg.textContent = ''; msg.classList.remove('pl-msg-err'); }
+    _plClearChooser();
+    _plCloseConfirm();
+  }
+
+  // One toast says the host turned the tab off: from the live hide, or from a
+  // stale page's refused read or upload in the server's words. The hide that
+  // follows a refusal does not say it again.
+  function _plAnnounceTabOff(text) {
+    if (_plOffAnnounced) return;
+    _plOffAnnounced = true;
+    _plToast(text || _PL_TAB_OFF, { urgent: true });
+  }
+
+  // The server refused guest playlist work because the host hid the tab: this
+  // page missed the live event (its socket was closed). Re-read the appearance
+  // so the tab hides through the same path the event takes. The admin page
+  // passes no callback, and the server never refuses the host.
+  function _plHiddenByServer() {
+    if (_config && typeof _config.refreshFacets === 'function') _config.refreshFacets();
   }
 
   function activateView(viewId) {
@@ -5904,7 +6605,10 @@
         const card = document.querySelector('#playlist-list .pl-intake');
         if (card && _plPendingLink) { card.hidden = false; _plConsumeLink(card); card.scrollIntoView({ block: 'nearest' }); }
         else if (card && _plShowGuide) { _plApplyLinkGuide(card); card.scrollIntoView({ block: 'nearest' }); }
-        else if (card) _plClearLinkGuide(card);
+        else {
+          if (card) _plClearLinkGuide(card);
+          _plReturnToPlace();
+        }
         _plShowGuide = false;
       }
     }
@@ -5968,6 +6672,8 @@
         if (strip && strip.scrollWidth > strip.clientWidth) _revealTab(strip.querySelector('.tab.active'));
       }, 150);
     });
+    // A playlist loaded or removed in another browser tab reaches this picker.
+    window.addEventListener('storage', _plOnStorage);
     // Hydrate the playing track once so a reload mid-song marks its row. A
     // now-playing push that lands first is newer than this answer, so it wins.
     _api('GET', '/api/now-playing').then(([status, d]) => {

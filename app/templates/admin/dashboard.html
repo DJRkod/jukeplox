@@ -125,9 +125,6 @@
        instead of an inline style per button; the inset ring keeps it the same
        height as a borderless primary. */
     .btn-secondary { background: var(--surface2); color: var(--text); box-shadow: inset 0 0 0 1px var(--border); }
-    /* A disclosure inside a settings card (the YouTube key steps, "Configure server…"). */
-    .settings-disclosure { margin-top: .4rem; }
-    .settings-disclosure > summary { cursor: pointer; font-size: .8rem; color: var(--muted); }
     /* Scoped to #volume-slider (the only range input here): a bare
        input[type=range] selector has attribute-specificity (0,1,1) that beat
        .np-progress-bar (0,1,0), capping the SEEK bar at 140px too. */
@@ -241,9 +238,13 @@
       border-radius: 6px; padding: .4rem .7rem; font-size: .85rem; }
     #settings input:focus, #settings select:focus { outline: none; border-color: var(--accent); }
     #settings .closing-fields { display: flex; flex-direction: column; gap: .45rem; }
-    /* The key row's controls, note and help wrap inside the control column
-       instead of dropping the whole group under the label. */
-    #youtube-key-row > .radio-group { flex: 1 1 18rem; min-width: 0; }
+    /* A control group wider than the space beside its label wraps inside the
+       control column instead of dropping the whole group under the label (at
+       1024 px it did for Auto-resume, International thresholds, Playlist bulk
+       add and Browse tabs). On a phone the label takes its own line (the
+       620 px rule below), so the group still stacks under it. */
+    #settings .panel-row > label:first-child + .radio-group,
+    #settings .panel-row > label:first-child + .field-prose { flex: 1 1 18rem; min-width: 0; }
     /* Sources sub-blocks reuse the Setup subhead + input treatment (multi-source U14). */
     #libraries .settings-subhead { font-size: .7rem; letter-spacing: .14em; text-transform: uppercase;
       color: var(--accent); font-weight: 600; opacity: .9; margin: 1.1rem 0 .6rem; }
@@ -475,6 +476,10 @@
        gear-free in both forms — defaults live there. */
     @media (min-width: 960px) { body:has(#pview-jukebox.active) .appearance-gear { display: flex; } }
     @media (max-width: 959px) { body:has(#pview-jukebox.active #search-view.active) .appearance-gear { display: flex; } }
+    /* Wherever the gear shows, the toast sits above it rather than over it:
+       the gear's 36px plus its 12px inset, and a 12px gap. */
+    @media (min-width: 960px) { body:has(#pview-jukebox.active) .toast { bottom: calc(60px + env(safe-area-inset-bottom, 0px)); } }
+    @media (max-width: 959px) { body:has(#pview-jukebox.active #search-view.active) .toast { bottom: calc(60px + env(safe-area-inset-bottom, 0px)); } }
     .appearance-panel { position: fixed; right: 12px; bottom: calc(56px + env(safe-area-inset-bottom, 0px)); width: 224px; background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 12px; box-shadow: 0 8px 28px rgba(0,0,0,.6); z-index: 950; display: none; }
     body:has(#pview-jukebox.active) .appearance-panel.open { display: block; }
     /* Admin's strip wraps (no scroll), so the docked ⚙ is a plain pill
@@ -556,9 +561,9 @@
     .admin-shell .tab.active { background: var(--accent-dim); color: var(--accent); }
     .admin-shell .view { display: none; }
     .admin-shell .view.active { display: block; }
-    /* Search input + filter tabs + results pane (admin denser variant) */
-    .admin-shell #search-input { width: 100%; padding: .55rem .8rem; background: var(--surface2); border: 1px solid var(--border); color: var(--text); border-radius: 6px; font-size: .9rem; }
-    .admin-shell #search-input:focus { outline: none; border-color: var(--accent); }
+    /* Search input: its look is the shared .jp-field (static/browse/rail.css),
+       the same field as the guest search box; only its width is set here. */
+    .admin-shell #search-input { width: 100%; }
     /* Clear-× affordance (treatment C) — scheme-following via accent vars */
     .admin-shell .search-field { position: relative; display: flex; align-items: center; }
     .admin-shell .search-field #search-input { padding-right: 2.4rem; }
@@ -739,7 +744,7 @@
         <div id="search-view" class="view active">
           <div id="search-bar">
             <div class="search-field">
-              <input type="search" id="search-input" placeholder="Search tracks, albums, artists, genres…">
+              <input type="search" id="search-input" class="jp-field" placeholder="Search tracks, albums, artists, genres…">
               <button class="search-clear" type="button" aria-label="Clear search">✕</button>
             </div>
             <div id="search-filter-tabs" role="tablist" aria-label="Search filters">
@@ -1234,16 +1239,17 @@
           <span class="field-note" id="guest-bulk-add-note">(only while the Playlist tab below is shown to guests)</span>
         </div>
       </div>
-      <!-- YouTube playlist links: the host's Google API key. It has its own
-           Save and Clear (POST/DELETE /admin/youtube-key) and is not part of
-           Save Settings: the key is never served back, so the batched form
-           could only ever hold an empty field. -->
-      <div class="panel-row" id="youtube-key-row" data-save-mode="own">
+      <!-- YouTube playlist links: the host's Google API key. A typed key is a
+           pending change like any other row, and Save Settings (or the
+           unsaved-changes bar) saves it, but through its own route
+           (POST /admin/youtube-key, checked with Google) rather than the
+           batched body. Clear deletes it at once. The key is never served
+           back, so the field only ever holds a key being typed. -->
+      <div class="panel-row" id="youtube-key-row">
         <label for="youtube-key">YouTube links:</label>
         <div class="radio-group">
           <input id="youtube-key" type="password" autocomplete="off" spellcheck="false"
                  placeholder="Google API key" aria-label="YouTube Data API key" style="width:260px;max-width:100%">
-          <button type="button" class="btn btn-primary btn-sm" id="btn-save-youtube-key" disabled>Save key</button>
           <button type="button" class="btn btn-sm btn-secondary" id="btn-clear-youtube-key" hidden>Clear</button>
           <button type="button" class="info-i" title="Lets you and your guests paste a YouTube or YouTube Music playlist link on the Playlist tab. Saving checks the key with Google once; a key that fails is not stored. Open pages pick up a change on their next load.">&#9432;</button>
           <div><span class="field-note">(the key needs the YouTube Data API v3 enabled and no application restriction)</span></div>

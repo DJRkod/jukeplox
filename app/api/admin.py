@@ -2618,6 +2618,28 @@ async def update_settings(body: SettingsRequest):
     if body.guest_bulk_add is not None:
         await database.set_setting("guest_bulk_add", "1" if body.guest_bulk_add else "0")
 
+    # Browse-facet flags, bool → "1"/"0", written BEFORE any broadcast. A real
+    # change goes to guest sockets on its own light event (not the appearance
+    # repaint, which these instant-save keys must never fire), so a hidden tab
+    # leaves open guest pages within seconds. The guest page caches the dict
+    # for its next appearance repaint, so that repaint cannot bring a hidden
+    # tab back.
+    _facet_flags = ("facet_genre", "facet_years", "facet_mostplayed",
+                    "facet_recentlyadded", "facet_highestrated", "facet_radio",
+                    "facet_playlist")
+    if any(getattr(body, _flag) is not None for _flag in _facet_flags):
+        _facets_before = await database.get_browse_facets()
+        for _flag in _facet_flags:
+            _v = getattr(body, _flag)
+            if _v is not None:
+                await database.set_setting(_flag, "1" if _v else "0")
+        _facets_after = await database.get_browse_facets()
+        if _facets_after != _facets_before:
+            from app.events.bus import manager
+            from app.events.types import GuestFacetsChangedEvent
+            await manager.broadcast_to_guests(
+                GuestFacetsChangedEvent(browse_facets=_facets_after))
+
     # Glow-up plan U1 (R9), extended for tile view (2026-06-15 U1): a change to
     # ANY appearance default broadcasts ALL current values; clients re-resolve
     # (their local overrides win client-side). One event, all knobs.
@@ -2652,14 +2674,11 @@ async def update_settings(body: SettingsRequest):
             guest_bulk_add=await database.get_guest_bulk_add(),
         ))
 
-    # Track ratings + tags (2026-06-26 plan U4): guest-visibility + Browse-facet
-    # flags, all bool → "1"/"0". No appearance broadcast — guests pick these up
-    # on the next load (live propagation is deferred per the plan).
+    # Track ratings + tags (2026-06-26 plan U4): guest-visibility flags, all
+    # bool → "1"/"0". No appearance broadcast — guests pick these up on the
+    # next load.
     for _flag in ("ratings_visible_to_guests", "tags_visible_to_guests",
-                  "guest_radio_control",
-                  "facet_genre", "facet_years", "facet_mostplayed",
-                  "facet_recentlyadded", "facet_highestrated", "facet_radio",
-                  "facet_playlist"):
+                  "guest_radio_control"):
         _v = getattr(body, _flag)
         if _v is not None:
             await database.set_setting(_flag, "1" if _v else "0")

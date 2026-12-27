@@ -20,6 +20,8 @@ PL = "PLx7Fq2_Ab-c9Zt4"
     f"https://m.youtube.com/playlist?list={PL}",
     f"youtube.com/playlist?list={PL}",
     f"Party list (https://www.youtube.com/playlist?list={PL}).",
+    f"\u201chttps://www.youtube.com/playlist?list={PL}\u201d",
+    f"Link: \u2018https://music.youtube.com/browse/VL{PL}\u2019",
 ])
 def test_playlist_links_yield_the_list_identifier(text):
     assert extract_playlist_id(text) == PL
@@ -50,6 +52,21 @@ def test_lists_only_their_owner_can_read_are_refused(ident):
 @pytest.mark.parametrize("ident", ["RDCLAK5uy_kmPRjHDECIcuVwnKsx2Ng7fyNgFKWNJFs", "OLAK5uy_mEXAMPLEalbum0123"])
 def test_curated_and_album_lists_pass(ident):
     assert extract_playlist_id(f"https://music.youtube.com/playlist?list={ident}") == ident
+
+
+def test_music_browse_vl_link_yields_the_list_identifier():
+    assert extract_playlist_id(f"https://music.youtube.com/browse/VL{PL}") == PL
+
+
+def test_browse_path_that_is_not_a_playlist_is_rejected():
+    with pytest.raises(YouTubeReadError) as exc:
+        extract_playlist_id("https://music.youtube.com/browse/UCabc123channel")
+    assert exc.value.category == "not_playlist"
+
+
+def test_playlist_link_wins_over_a_plain_video_link_in_the_same_paste():
+    text = f"https://youtu.be/dQw4w9WgXcQ and https://www.youtube.com/playlist?list={PL}"
+    assert extract_playlist_id(text) == PL
 
 
 def test_every_refusal_carries_a_guest_sentence():

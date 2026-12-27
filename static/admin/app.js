@@ -187,29 +187,46 @@ function decorateQueueRow(row, item, idx) {
 }
 
 // Admin remove plan (unify-queue-remove U4): returns { singles, albums } for the
-// shared playback remove renderer. Admin scope = EVERY row. Albums are grouped
-// by consecutive same-album_id metadata (admin has no receipts): a run of >=2
-// gets the full-height bar (removes the whole album in one call via the
-// entry-based /api/queue/undo) AND keeps a per-row ✕ on each album row so an
-// admin can still pluck one track. Non-album rows get a chip. Single-row removal
+// shared playback remove renderer. Admin scope = EVERY row. A playlist batch is
+// grouped first: a run of >=2 rows sharing one owner_token (the token every row
+// of one Add tracks press carries; a Surprise pick is one row, an album add has
+// none). Then albums, by consecutive same-album_id metadata (admin has no
+// receipts). Each group run gets the full-height bar (removes its rows in one
+// call via the entry-based /api/queue/undo) AND keeps a per-row ✕ on each row so
+// an admin can still pluck one track. Other rows get a chip. Single-row removal
 // stays on the position DELETE (queueRemove(idx) — admin renders the full,
 // untruncated queue, so render index == queue position, as the existing
 // Play-Next/Remove wiring already assumes). Drag + Play-Next come from
 // decorateQueueRow.
 function adminRemovePlan(items) {
-  const removeEntries = async (entries) => {
-    const [status] = await api('POST', '/api/queue/undo', { entries });
-    if (status !== 200) showToast('Could not remove album');
-    // success re-renders via the queue_changed broadcast
+  const removeEntries = async (entries, playlist) => {
+    let removed;
+    try { ({ removed } = await api('POST', '/api/queue/undo', { entries })); }
+    catch { showToast(playlist ? 'Could not remove playlist tracks' : 'Could not remove album'); return; }
+    // An album's removal shows in the re-render from the queue_changed broadcast.
+    if (!playlist) return;
+    removed = removed || 0;
+    showToast(removed === 0 ? 'Already gone'
+      : `Removed ${removed} playlist track${removed === 1 ? '' : 's'}`
+        + (removed < entries.length ? ` — ${entries.length - removed} had already left the queue` : ''));
   };
+  // End of the run of rows sharing items[i][field]; `stop` ends it early.
+  const runEnd = (i, field, stop) => {
+    const v = items[i][field];
+    let j = i + 1;
+    if (v) { while (j < items.length && items[j][field] === v && !(stop && stop(j))) j++; }
+    return j;
+  };
+  // An album run never swallows the first row of a playlist batch.
+  const startsBatch = (k) => runEnd(k, 'owner_token') - k >= 2;
   const singles = [];
   const albums = [];
   let i = 0;
   while (i < items.length) {
-    const aid = items[i].album_id;
-    let j = i + 1;
-    if (aid) { while (j < items.length && items[j].album_id === aid) j++; }
-    if (aid && j - i >= 2) {
+    let j = runEnd(i, 'owner_token');
+    const playlist = j - i >= 2;
+    if (!playlist) j = runEnd(i, 'album_id', startsBatch);
+    if (j - i >= 2) {
       const idxs = [];
       const entries = [];
       for (let k = i; k < j; k++) {
@@ -217,7 +234,9 @@ function adminRemovePlan(items) {
         entries.push({ track_id: items[k].track_id, added_at: items[k].added_at });
       }
       const rowRemovers = idxs.map((idx) => () => queueRemove(idx));
-      albums.push({ idxs, remove: () => removeEntries(entries), rowRemovers });
+      const group = { idxs, remove: () => removeEntries(entries, playlist), rowRemovers };
+      if (playlist) group.label = 'Remove these playlist tracks';
+      albums.push(group);
       i = j;
     } else {
       const idx = i;
@@ -1857,29 +1876,31 @@ document.getElementById('btn-cancel-subsonic').addEventListener('click', () => {
 });
 document.getElementById('btn-connect-subsonic').addEventListener('click', connectSubsonic);
 
-// YouTube key (Setup → Settings): its own Save and Clear against
-// /admin/youtube-key, outside Save Settings and the unsaved-changes count (the
-// input is not in the settings field registry). Save stays disabled while the
-// field is empty or a check is running; the key is checked with Google once
-// and a refused key is not stored. Wrapped so it adds no top-level names.
+// YouTube key (Setup → Settings): a deferred row like the rest of Settings.
+// A typed key counts as a pending change, and Save Settings or the
+// unsaved-changes bar fires jp:settings-save, on which this block sends the key
+// to /admin/youtube-key. It never enters the batched body: the key is checked
+// with Google once and a refused key is not stored, so the row stays unsaved
+// with the reason under it. Clear deletes at once. Wrapped so it adds no
+// top-level names.
 (() => {
   const input = document.getElementById('youtube-key');
-  const save = document.getElementById('btn-save-youtube-key');
   const clear = document.getElementById('btn-clear-youtube-key');
   const err = document.getElementById('youtube-key-error');
-  if (!input || !save || !clear || !err) return;
+  if (!input || !clear || !err) return;
   let busy = false;
-  const sync = () => { save.disabled = busy || !input.value.trim(); };
   // A stored key shows as the field's placeholder plus Clear; it is never served.
   const showSet = (isSet) => {
     clear.hidden = !isSet;
     input.placeholder = isSet ? 'Key saved \u2014 paste to replace' : 'Google API key';
   };
   const fail = (text) => { err.textContent = text; err.hidden = false; };
-  save.addEventListener('click', async () => {
+  document.addEventListener('jp:settings-save', async () => {
     const key = input.value.trim();
     if (!key || busy) return;
-    busy = true; sync(); save.textContent = 'Checking…'; err.hidden = true;
+    // Read-only, not disabled, while Google checks it: the field keeps its
+    // value and still takes the input event that clears its unsaved mark.
+    busy = true; input.readOnly = true; err.hidden = true;
     try {
       const resp = await fetch('/admin/youtube-key', {
         method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ key }),
@@ -1899,10 +1920,8 @@ document.getElementById('btn-connect-subsonic').addEventListener('click', connec
       showToast('YouTube key saved — open pages pick it up on their next load');
     } catch {
       fail('Couldn’t reach the jukebox. Check the connection and try again.');
-    } finally { busy = false; save.textContent = 'Save key'; sync(); }
+    } finally { busy = false; input.readOnly = false; }
   });
-  input.addEventListener('input', sync);
-  input.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); save.click(); } });
   clear.addEventListener('click', async () => {
     if (!confirm('Clear the YouTube key? Guests can no longer load YouTube playlist links.')) return;
     err.hidden = true;
@@ -1913,7 +1932,6 @@ document.getElementById('btn-connect-subsonic').addEventListener('click', connec
       showToast('YouTube key cleared');
     } catch { fail('Couldn’t clear the key. Try again.'); }
   });
-  sync();
 })();
 
 // "Connect Emby" reveals its inline form; Cancel hides it; Connect submits.
@@ -2283,11 +2301,10 @@ async function loadSettings() {
 }
 
 document.getElementById('btn-save-settings').addEventListener('click', async () => {
-  // A typed YouTube key rides along with any Save (this button and the
-  // unsaved-changes bar both land here); it goes through its own route.
-  const ykTyped = document.getElementById('youtube-key');
-  const ykSaveBtn = document.getElementById('btn-save-youtube-key');
-  if (ykTyped && ykTyped.value.trim() && ykSaveBtn && !ykSaveBtn.disabled) ykSaveBtn.click();
+  // Rows that save through a route of their own (the YouTube key) listen for
+  // this; the unsaved-changes bar drives this button, so it fires there too.
+  // Fired before the batched POST so a refused batch does not hold them back.
+  document.dispatchEvent(new CustomEvent('jp:settings-save'));
   const endBehavior = document.querySelector('[name=end-behavior]:checked').value;
   const railMode = document.querySelector('[name=rail-mode]:checked').value;
   const defaultView = document.querySelector('[name=default-view]:checked').value;
@@ -2731,17 +2748,16 @@ document.querySelectorAll('[name=rail-alpha-mode]').forEach(r => r.addEventListe
     document.querySelectorAll('#settings .panel-row, #output .panel-row').forEach(row => {
       if (row.dataset.saveTagged) return;
       const instant = row.dataset.saveMode === 'instant';
-      // A row with its own Save button (the YouTube key): neither instant nor
-      // part of Save Settings, so it says so in the same tag recipe.
-      const own = row.dataset.saveMode === 'own';
-      const deferred = FIELDS.some(f => rowFor(f) === row);
-      if (!instant && !deferred && !own) return;
+      // The YouTube key saves with Save Settings but through its own route, so
+      // it is a deferred row without an entry in the batched field registry.
+      const deferred = row.id === 'youtube-key-row' || FIELDS.some(f => rowFor(f) === row);
+      if (!instant && !deferred) return;
       row.dataset.saveTagged = '1';
       const lead = row.querySelector('label');
       if (lead) {
         const tag = document.createElement('span');
         tag.className = 'save-tag ' + (instant ? 'is-instant' : 'is-deferred');
-        tag.textContent = instant ? 'instant' : own ? 'own save' : 'needs save';
+        tag.textContent = instant ? 'instant' : 'needs save';
         lead.appendChild(tag);
       }
       if (!instant) {
@@ -2782,7 +2798,8 @@ document.querySelectorAll('[name=rail-alpha-mode]').forEach(r => r.addEventListe
     });
     rowOf[EDITORS] = idOf(editorsRow());
     if (typeof editorsDirty !== 'undefined' && editorsDirty) dirty.push(EDITORS);
-    // A key typed but not yet saved is outstanding too (its own Save sends it).
+    // A key typed but not yet saved is outstanding too (Save Settings sends it
+    // through its own route).
     const ykInput = document.getElementById('youtube-key');
     if (ykInput) {
       rowOf[YOUTUBE_KEY] = idOf(ykInput.closest('.panel-row'));
