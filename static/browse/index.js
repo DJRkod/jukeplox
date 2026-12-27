@@ -4198,7 +4198,7 @@
     + 'It stays on this device; Jukeplox never contacts Spotify.';
   // With a YouTube key stored the lead names both ways in.
   const _PL_LEAD_BOTH = 'Upload a playlist export or paste a YouTube playlist link to see which of its tracks '
-    + 'are here, in order, ready to queue. Playlists stay on this device; the jukebox reads YouTube links '
+    + 'are here, in order, ready to queue. Playlists stay on this device; Jukeplox reads YouTube links '
     + 'and never contacts Spotify.';
   // A YouTube link pasted while the host has stored no key.
   const _PL_YT_NO_KEY = 'That looks like a YouTube playlist. The host hasn\u2019t enabled YouTube links on this jukebox.';
