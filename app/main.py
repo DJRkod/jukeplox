@@ -37,6 +37,14 @@ logging.basicConfig(
 # which is the whole point of turning debug on.
 logging.getLogger("aiosqlite").setLevel(logging.INFO)
 
+# Keep credentials out of the log. httpx logs every request at INFO as
+# "HTTP Request: GET <full URL>", and some upstream URLs carry a credential in
+# the query string: the stream proxy's Plex part URLs (X-Plex-Token) and every
+# Subsonic call (apiKey, or token and salt). Raised to WARNING, neither httpx
+# nor httpcore writes a request URL.
+for _http_logger in ("httpx", "httpcore"):
+    logging.getLogger(_http_logger).setLevel(logging.WARNING)
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
