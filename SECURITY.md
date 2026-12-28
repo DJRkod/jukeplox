@@ -18,8 +18,13 @@ Jukeplox runs with Docker **host networking**, which puts the admin port on all 
 host's interfaces. It is designed to run on a **trusted LAN**:
 
 - **Guest pages need no login** — anyone who can reach the address can browse and queue.
-- **The admin surface is password-protected** (set at first run; no reset), but the port
-  is open on the LAN.
+- **The admin surface is password-protected by default** (set at first run, resettable in
+  Setup), but the port is open on the LAN. The owner can turn the password off; a device on
+  the LAN that then opens `/admin` is signed in as admin. That automatic sign-in is refused
+  for a request from a non-local address, one carrying a proxy forwarding header, and any
+  install with `COOKIE_SECURE=true`. A proxy, tunnel or port forward that adds no such
+  header cannot be detected, so keep the password on whenever anything other than a direct
+  LAN connection reaches the port.
 
 If the host is reachable from the internet, firewall the port. When serving over HTTPS
 (e.g. behind a reverse proxy), set `COOKIE_SECURE=true`. See the README's **Notes →

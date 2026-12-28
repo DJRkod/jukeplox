@@ -1934,6 +1934,83 @@ document.getElementById('btn-connect-subsonic').addEventListener('click', connec
   });
 })();
 
+// Admin password (optional). While it is on, the row resets it; ticking the
+// box while it is off reveals the same row as the turn-on step.
+(() => {
+  const toggle = document.getElementById('admin-password-enabled');
+  const row = document.getElementById('admin-new-password-row');
+  const label = document.getElementById('admin-new-password-label');
+  const pw = document.getElementById('admin-new-password');
+  const confirmPw = document.getElementById('admin-confirm-password');
+  const save = document.getElementById('btn-admin-password-save');
+  const cancel = document.getElementById('btn-admin-password-cancel');
+  const err = document.getElementById('admin-password-error');
+  const signOut = document.querySelector('.logout');
+  if (!toggle || !row || !label || !pw || !confirmPw || !save || !cancel || !err) return;
+  let enabled = true;
+  let turningOn = false;   // the box was ticked while off; the new password is not saved yet
+  let busy = false;
+  const fail = (text) => { err.textContent = text; err.hidden = false; };
+  const clearFields = () => { pw.value = ''; confirmPw.value = ''; err.hidden = true; };
+  const syncSignOut = (autoSignIn) => { if (signOut) signOut.hidden = autoSignIn === true; };
+  const render = () => {
+    toggle.checked = enabled || turningOn;
+    row.hidden = !enabled && !turningOn;
+    label.textContent = enabled ? 'Reset password:' : 'New password:';
+    save.textContent = enabled ? 'Save password' : 'Turn on';
+    cancel.hidden = enabled;
+  };
+  document.addEventListener('jp:settings-hydrated', (e) => {
+    enabled = e.detail.admin_password_enabled !== false;
+    syncSignOut(e.detail.admin_auto_sign_in);
+    if (enabled) turningOn = false;
+    // Save Settings and the unsaved-changes bar re-hydrate the page; that must
+    // not wipe a new password being typed or a save in flight.
+    if (!turningOn && !busy) clearFields();
+    render();
+  });
+  toggle.addEventListener('change', async () => {
+    if (busy) { render(); return; }
+    if (toggle.checked) { turningOn = true; clearFields(); render(); pw.focus(); return; }
+    if (!enabled) { turningOn = false; clearFields(); render(); return; }
+    busy = true; toggle.disabled = true;
+    try {
+      const r = await api('POST', '/admin/auth/password/disable');
+      enabled = false;
+      clearFields();
+      render();
+      syncSignOut(r.admin_auto_sign_in);
+      showToast('Admin password turned off');
+    } catch (e) {
+      render();
+      showToast(e.status === 401 ? 'This browser was signed out. Reload the page.'
+        : 'Couldn’t turn the password off. Try again.');
+    } finally { busy = false; toggle.disabled = false; }
+  });
+  cancel.addEventListener('click', () => { turningOn = false; clearFields(); render(); });
+  save.addEventListener('click', async () => {
+    if (busy) return;
+    if (!pw.value) { fail('Enter a password.'); return; }
+    if (pw.value !== confirmPw.value) { fail('Passwords do not match.'); return; }
+    busy = true; save.disabled = true; err.hidden = true;
+    const wasOff = !enabled;
+    try {
+      await api('POST', '/admin/auth/password', { password: pw.value });
+      enabled = true;
+      turningOn = false;
+      clearFields();
+      render();
+      syncSignOut(false);
+      showToast(wasOff ? 'Admin password turned on. Other browsers were signed out.'
+        : 'Password changed. Other browsers were signed out.');
+    } catch (e) {
+      fail(e.status === 422 ? 'That password is too long. Use at most 72 bytes.'
+        : e.status === 401 ? 'This browser was signed out. Reload the page and try again.'
+        : 'Couldn’t save the password. Try again.');
+    } finally { busy = false; save.disabled = false; }
+  });
+})();
+
 // "Connect Emby" reveals its inline form; Cancel hides it; Connect submits.
 document.getElementById('btn-connect-emby-toggle').addEventListener('click', () => {
   const form = document.getElementById('emby-connect-form');

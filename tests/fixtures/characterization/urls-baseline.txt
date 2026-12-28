@@ -1,5 +1,7 @@
 /admin/artist-exclusions
 /admin/auth/logout
+/admin/auth/password
+/admin/auth/password/disable
 /admin/history/remove-play
 /admin/login
 /admin/most-played/remove

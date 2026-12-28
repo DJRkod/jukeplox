@@ -4,6 +4,7 @@ Wraps the plex.auth PIN flow used by the in-dashboard Plex connect feature.
 """
 
 import logging
+import time
 
 import httpx
 
@@ -14,9 +15,32 @@ from app.plex import health
 _log = logging.getLogger(__name__)
 
 
+# PINs this server started, so the poll only completes a flow it began. The poll
+# is a GET, and a cross-site page can steer a signed-in browser through a GET;
+# without this it could make the jukebox adopt a Plex account the attacker
+# authorized on a PIN of their own. In memory: a restart drops pending flows,
+# which the dashboard's own two-minute poll window already tolerates.
+_ISSUED_TTL_S = 600
+_issued: dict[tuple[int, str], float] = {}
+
+
+def _forget_expired(now: float) -> None:
+    for key in [k for k, until in _issued.items() if until <= now]:
+        del _issued[key]
+
+
 async def start_flow(client_id: str | None = None) -> dict:
     """Begin the PIN flow. Returns pin info to send to the browser."""
-    return await plex_auth.generate_pin(client_id)
+    pin = await plex_auth.generate_pin(client_id)
+    now = time.monotonic()
+    _forget_expired(now)
+    _issued[(int(pin["id"]), str(pin["client_id"]))] = now + _ISSUED_TTL_S
+    return pin
+
+
+def was_issued(pin_id: int, client_id: str) -> bool:
+    _forget_expired(time.monotonic())
+    return (pin_id, client_id) in _issued
 
 
 async def complete_flow(pin_id: int, client_id: str) -> "health.ReconcileResult | None":

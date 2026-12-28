@@ -84,7 +84,7 @@ On the headless path, two host quirks bite on some systems:
 
 Open `http://<IP>` and:
 
-1. Set an admin password — **≥12 chars, no reset** (forgetting it means wiping data).
+1. Set an admin password — no minimum length. You can reset it, or turn it off, later in **Setup**.
 2. Add a music source under **Setup → Libraries** — Plex (enter the code at plex.tv),
    Jellyfin (sign in), Emby (URL + username + password), OpenSubsonic (URL + API key +
    username — Navidrome is the validated reference, others are best-effort), or a local
@@ -214,6 +214,6 @@ A `--source` or `--prefix` install prints its own re-run command at the end of e
 - **"Could not pull"** — the image must be public; anonymous Docker Hub pulls are rate-limited. `docker login` or wait, then retry.
 - **No speakers** — needs `--network host`. On NAS the dbus mount is required ("Falling back to avahi over D-Bus" is normal).
 - **No sound from local speakers** — desktop: use the PulseAudio route, not `/dev/snd`. Headless: confirm `--device /dev/snd --group-add audio` and **System Audio** in Setup → Output; `-e GST_DEBUG=3` shows the error.
-- **Forgot admin password** — no reset; start fresh: `docker rm -f jukeplox && docker volume rm jukeplox-data` (keeps your Plex library; clears settings + queue).
+- **Forgot admin password** — `docker exec jukeplox python -m app.auth.recover` turns the password off (native install: `sudo -u jukeplox sh -c 'set -a; . /etc/jukeplox/env; cd /opt/jukeplox/app && exec /opt/jukeplox/venv/bin/python -m app.auth.recover'`). Then open `/admin` from your network and set a new password in **Setup**.
 - **Plex plays via the internet instead of your LAN** — a containerized Plex server (e.g. a TrueNAS app) may only advertise an internal container address, so Jukeplox falls back to your public address. Fix it server-side: in Plex, **Settings → Network → Custom server access URLs**, add `http://<plex-LAN-IP>:32400`, then reconnect Plex in Jukeplox.
-- **Security** — exposes the admin port on all interfaces. Run on a trusted LAN; firewall if internet-reachable — guest pages need no login.
+- **Security** — exposes the admin port on all interfaces. Run on a trusted LAN; firewall if internet-reachable — guest pages need no login. With the admin password off, anyone on your network who opens `/admin` gets full admin control; keep it on behind a reverse proxy or if internet-reachable.
