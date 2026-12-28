@@ -6094,3 +6094,12 @@ def test_appearance_reports_whether_youtube_links_work(mock_deps, is_set):
     body = resp.json()
     assert body["youtube_links"] is is_set
     assert "youtube_api_key" not in body
+
+
+@pytest.mark.parametrize("path", ["/api/search", "/api/search/broad"])
+def test_search_text_longer_than_the_cap_is_refused(path):
+    """Guest search text runs through title regexes; the cap bounds that work."""
+    from app.api.guest import MAX_SEARCH_QUERY
+    from app.main import app
+    resp = TestClient(app).get(path, params={"q": "a" * (MAX_SEARCH_QUERY + 1)})
+    assert resp.status_code == 422

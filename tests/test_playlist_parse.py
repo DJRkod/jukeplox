@@ -532,3 +532,40 @@ def test_a_sourced_playlist_serialises_its_marker():
     assert d["source"] == "youtube"
     assert d["source_id"] == "PLfictional0123456789"
     assert d["entries"][0]["unavailable"] is True
+
+
+# ── hostile structure is "unreadable", never an uncaught error ────────────────
+
+@pytest.mark.parametrize("data", [b"[" * 100000, b'{"a":' * 100000], ids=["arrays", "objects"])
+def test_deeply_nested_json_is_unreadable(data):
+    from app.playlist.parse import PlaylistParseError, parse_export
+    with pytest.raises(PlaylistParseError) as exc:
+        parse_export(data)
+    assert exc.value.category == "unreadable"
+
+
+def test_a_zip_member_with_an_undecodable_name_is_unreadable():
+    import io, zipfile
+    from app.playlist.parse import PlaylistParseError, parse_export
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("list.csv", "Track Name,Artist Name(s)\nNeon Ferry,Ostra Vale\n")
+    raw = bytearray(buf.getvalue())
+    # Mark the local header's name as UTF-8 and make it invalid UTF-8; the
+    # central directory still says "list.csv".
+    assert raw[:4] == b"PK\x03\x04"
+    raw[6] |= 0x08                     # general-purpose flag: UTF-8 names
+    raw[30] = 0xFF                     # first byte of the local file name
+    with pytest.raises(PlaylistParseError) as exc:
+        parse_export(bytes(raw))
+    assert exc.value.category == "unreadable"
+
+
+def test_any_unexpected_parser_failure_is_unreadable(monkeypatch):
+    from app.playlist import parse
+    def boom(_text):
+        raise KeyError("surprise")
+    monkeypatch.setattr(parse, "_parse_csv", boom)
+    with pytest.raises(parse.PlaylistParseError) as exc:
+        parse.parse_export(b"Track Name,Artist Name(s)\nNeon Ferry,Ostra Vale\n")
+    assert exc.value.category == "unreadable"

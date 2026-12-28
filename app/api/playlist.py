@@ -32,12 +32,14 @@ from __future__ import annotations
 
 import asyncio
 import pathlib
+import time
 
-from fastapi import APIRouter, File, HTTPException, Request, UploadFile
+from fastapi import APIRouter, HTTPException, Request
+from starlette.datastructures import UploadFile
 from pydantic import BaseModel, Field, field_validator
 
 from app import database, state
-from app.api.guest import _playlist_hidden_from
+from app.api.guest import _playlist_hidden_from, _viewer_is_admin
 from app.playlist.match import match_entries
 from app.playlist.parse import (
     DEFAULT_CSV_NAME, MAX_ARTISTS, MAX_BYTES, MAX_ENTRIES, MAX_STRING, TOO_LARGE_MESSAGE,
@@ -61,9 +63,26 @@ async def _refuse_if_hidden(request: Request) -> None:
         raise _error(403, "playlist_hidden", HIDDEN_MESSAGE)
 
 
+# Multipart framing around the file: boundaries and part headers.
+_UPLOAD_OVERHEAD = 64 * 1024
+
+
 @router.post("/api/playlist/import")
-async def import_playlist(request: Request, file: UploadFile = File(...)):
+async def import_playlist(request: Request):
+    # Everything here runs before any of the body is read: the framework would
+    # otherwise spool an upload of any size to disk before the size check, and
+    # a hidden tab would still receive it. The server enforces Content-Length,
+    # so a declared size within the cap bounds what arrives.
     await _refuse_if_hidden(request)
+    declared = request.headers.get("content-length")
+    if declared is None:
+        raise _error(411, "too_large", TOO_LARGE_MESSAGE)
+    if not declared.isdigit() or int(declared) > MAX_BYTES + _UPLOAD_OVERHEAD:
+        raise _error(413, "too_large", TOO_LARGE_MESSAGE)
+    form = await request.form(max_files=1, max_fields=1)
+    file = form.get("file")
+    if not isinstance(file, UploadFile):
+        raise HTTPException(status_code=422, detail="Upload one file in the 'file' field")
     data = await file.read(MAX_BYTES + 1)
     if len(data) > MAX_BYTES:
         raise _error(413, "too_large", TOO_LARGE_MESSAGE)
@@ -95,6 +114,34 @@ _YOUTUBE_STATUS = {
 }
 
 
+# Each link read spends the host's daily YouTube quota (one call, plus one per
+# page of a long playlist), so a guest gets a few reads a minute. The host's
+# own page is not limited. In-process and reset on restart, like the radio
+# station browse limiter.
+_YOUTUBE_RATE_MAX = 5
+_YOUTUBE_RATE_WINDOW_S = 60.0
+_youtube_hits: dict[str, list[float]] = {}
+RATE_LIMITED_MESSAGE = "Too many playlist links at once. Wait a minute and try again."
+
+
+def _check_youtube_rate_limit(ip: str) -> None:
+    now = time.monotonic()
+    cutoff = now - _YOUTUBE_RATE_WINDOW_S
+    hits = [t for t in _youtube_hits.get(ip, ()) if t > cutoff]
+    if len(hits) >= _YOUTUBE_RATE_MAX:
+        _youtube_hits[ip] = hits
+        raise _error(429, "rate_limited", RATE_LIMITED_MESSAGE)
+    hits.append(now)
+    _youtube_hits[ip] = hits
+    for k in [k for k, v in _youtube_hits.items() if k != ip and not any(t > cutoff for t in v)]:
+        del _youtube_hits[k]
+
+
+def _reset_youtube_rate_limit() -> None:
+    """Test hook: clear the per-IP link-read buckets."""
+    _youtube_hits.clear()
+
+
 class YouTubeLinkRequest(BaseModel):
     url: str = Field(..., min_length=1, max_length=MAX_LINK_TEXT)
 
@@ -102,6 +149,8 @@ class YouTubeLinkRequest(BaseModel):
 @router.post("/api/playlist/youtube")
 async def youtube_playlist(body: YouTubeLinkRequest, request: Request):
     await _refuse_if_hidden(request)
+    if not await _viewer_is_admin(request):
+        _check_youtube_rate_limit(request.client.host if request.client else "unknown")
     try:
         playlist_id = extract_playlist_id(body.url)
         key = await database.get_youtube_api_key()

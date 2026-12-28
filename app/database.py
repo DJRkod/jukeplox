@@ -1146,6 +1146,36 @@ async def get_admin_password_enabled() -> bool:
     return await get_setting(ADMIN_PASSWORD_ENABLED_KEY) != "0"
 
 
+async def create_auto_session(token: str, created_at: str, expires_at: str) -> bool:
+    """Insert an automatic sign-in session only while setup is complete and the
+    password is still off, re-checked under the write lock. Turning the
+    password on deletes every other session in the same lock, so a request that
+    read "off" just before that cannot leave a session behind. Returns False,
+    inserting nothing, when the password is on.
+    """
+    db = _conn()
+    async with _write_tx_lock:
+        await _begin_immediate(db, "create_auto_session")
+        try:
+            async with db.execute(
+                "SELECT key, value FROM settings WHERE key IN ('setup_complete', ?)",
+                (ADMIN_PASSWORD_ENABLED_KEY,),
+            ) as cur:
+                values = {row["key"]: row["value"] for row in await cur.fetchall()}
+            if not values.get("setup_complete") or values.get(ADMIN_PASSWORD_ENABLED_KEY) != "0":
+                await db.rollback()
+                return False
+            await db.execute(
+                "INSERT INTO admin_sessions (token, created_at, expires_at) VALUES (?, ?, ?)",
+                (token, created_at, expires_at),
+            )
+            await db.commit()
+            return True
+        except BaseException:
+            await db.rollback()
+            raise
+
+
 async def apply_admin_auth_change(
     keep_token: str, updates: dict[str, str], *, sign_out_others: bool,
 ) -> bool:

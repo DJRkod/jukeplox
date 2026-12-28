@@ -33,7 +33,7 @@ def setup(request):
     with ExitStack() as stack:
         stack.enter_context(patch("app.database.get_setting", AsyncMock(side_effect=fake_get)))
         stack.enter_context(patch("app.auth.session.validate_session", side_effect=fake_validate))
-        stack.enter_context(patch("app.auth.session.create_session", create))
+        stack.enter_context(patch("app.auth.session.create_auto_session", create))
         stack.enter_context(patch("app.auth.session.clean_expired", clean))
         stack.enter_context(patch("app.config.settings.cookie_secure", False))
         yield store, create, clean

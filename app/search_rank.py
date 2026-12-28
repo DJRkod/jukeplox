@@ -66,7 +66,8 @@ _QUALIFIED_QUERY = re.compile(
     r"|\s-\s*" + _qualifier_form("dashed")
     + r"|\s" + _qualifier_form("bare") + r")\s*$"
 )
-_TRAILING_GROUP = re.compile(r"\s*[(\[][^()\[\]]*[)\]]\s*$|\s+-\s+.*$")
+# (?<!\s): start only at the beginning of a whitespace run (see title_tails).
+_TRAILING_GROUP = re.compile(r"(?<!\s)\s*[(\[][^()\[\]]*[)\]]\s*$|(?<!\s)\s+-\s+.*$")
 
 _LIVE_ALBUM = re.compile(r"\blive\b")
 # Release types (Plex format / content type, via album_meta "subtype").

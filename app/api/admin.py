@@ -80,8 +80,8 @@ async def admin_dashboard_page(request: Request):
     response = _templates.TemplateResponse(
         request, "admin/dashboard.html", {"auto_sign_in": auto},
         headers={"Cache-Control": "no-cache"})
-    if not signed_in:
-        await start_auto_session(response)
+    if not signed_in and not await start_auto_session(response):
+        return RedirectResponse(url="/admin/login")
     return response
 
 router = APIRouter(prefix="/admin", tags=["admin"], dependencies=[Depends(require_admin)])

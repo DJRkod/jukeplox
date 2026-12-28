@@ -134,11 +134,15 @@ async def _issue_session(response: Response) -> None:
     _set_session_cookie(response, await session_mgr.create_session())
 
 
-async def start_auto_session(response: Response) -> None:
+async def start_auto_session(response: Response) -> bool:
     """Expired sessions are purged first so unattended visits cannot pile
-    rows up."""
+    rows up. False when the password was turned on since the check."""
     await session_mgr.clean_expired()
-    await _issue_session(response)
+    token = await session_mgr.create_auto_session()
+    if token is None:
+        return False
+    _set_session_cookie(response, token)
+    return True
 
 
 # ── setup (first-run only) ────────────────────────────────────────────────────
