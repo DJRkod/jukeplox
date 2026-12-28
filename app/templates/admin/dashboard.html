@@ -48,6 +48,11 @@
        breakpoint the existing stack is untouched. */
     @media (min-width: 960px) {
       main { max-width: 1280px; }
+      /* The Jukebox view widens to 1600: a wide screen gives Browse the width
+         its ten tabs need on one row (~820px of strip) instead of leaving the
+         panel at ~808px between empty margins. Setup keeps 1280, where its
+         form rows stay compact. */
+      main:has(#pview-jukebox.active) { max-width: 1600px; }
       #pview-jukebox.active {
         display: grid;
         grid-template-columns: minmax(380px, 420px) 1fr;
@@ -550,11 +555,12 @@
     .a-loading { padding: 1.5rem; text-align: center; color: #555; font-size: .85rem; }
     /* Browse mode tabs (unprefixed; replaces .a-mode-tab) */
     .admin-shell #tabs { display: flex; gap: .3rem; margin-bottom: .75rem; flex-wrap: wrap; border-bottom: 1px solid var(--border); padding-bottom: .5rem; }
-    /* From 1024px up the ten tabs wrap as nine plus one, leaving Radio alone on
-       its own row (the browse panel is capped, so one row never fits at any
-       desktop width); a five-column grid balances them. Narrower screens wrap
-       naturally. */
-    @media (min-width: 1024px) {
+    /* Between 1024 and 1399px the browse panel is too narrow for the ten tabs
+       on one row, and a plain wrap leaves Radio alone on a second row; a
+       five-column grid balances them as two rows of five. From 1400px the
+       panel fits one row with room to spare for wider fonts; narrower
+       screens wrap naturally. */
+    @media (min-width: 1024px) and (max-width: 1399px) {
       .admin-shell #tabs { display: grid; grid-template-columns: repeat(5, max-content); gap: .3rem .4rem; }
     }
     .admin-shell .tab { padding: .3rem .8rem; border-radius: 6px; background: none; font-size: .82rem; cursor: pointer; color: #888; border: none; }
