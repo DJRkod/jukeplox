@@ -344,3 +344,11 @@ def test_plain_search_orders_ep_between_album_and_single_and_demotes_remix():
     meta = {"al-remix": {"subtype": "remix"}, "al-single": {"subtype": "single"},
             "al-ep": {"subtype": "ep"}, "al-spoken": {"subtype": "spoken_word"}}
     assert ids(rank_tracks(tracks, "lantern", NO_RULES, meta)) == ["spoken", "ep", "single", "remix"]
+
+
+def test_ranking_a_long_whitespace_query_stays_fast():
+    import time
+    from app.search_rank import rank_tracks
+    started = time.perf_counter()
+    rank_tracks([], "a" + " " * 20000 + "b", [], {})
+    assert time.perf_counter() - started < 0.5

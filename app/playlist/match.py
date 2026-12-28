@@ -116,6 +116,10 @@ def _entry_duration(entry: dict) -> int | None:
     return d if d and d > 0 else None
 
 
+def _squash(value) -> str:
+    return " ".join(str(value or "").split())
+
+
 class _Entry:
     """One entry's precomputed keys: base keys for the index probe and the
     prefix range, computed once on the loop before the batch is issued."""
@@ -126,9 +130,12 @@ class _Entry:
     def __init__(self, raw: dict):
         self.raw = raw
         self.premarked = bool(raw.get("unavailable"))
-        self.title = str(raw.get("title") or "").strip()
-        self.artists = _entry_artists(raw)
-        self.artist = str(raw.get("artist") or (self.artists[0] if self.artists else "")).strip()
+        # Whitespace runs collapse to one space up front: the rows are guest
+        # input, and every title and artist regex below is quadratic on a long
+        # run. Matching already treats repeated spaces as one.
+        self.title = _squash(raw.get("title"))
+        self.artists = [_squash(a) for a in _entry_artists(raw)]
+        self.artist = _squash(raw.get("artist") or (self.artists[0] if self.artists else ""))
         self.duration_ms = _entry_duration(raw)
         self.title_base = browse_base_key(self.title)
         # Primary probes: the unsplit credit and the first-listed act.

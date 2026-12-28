@@ -1906,8 +1906,13 @@ async def _tag_search_visible(request: Request) -> bool:
     return await database.get_tags_visible_to_guests() or await _viewer_is_admin(request)
 
 
+# Longer than any real song or artist search; bounds the work one request can
+# ask of the title and ranking regexes.
+MAX_SEARCH_QUERY = 200
+
+
 @router.get("/api/search")
-async def search(request: Request, q: str = Query(..., min_length=1)):
+async def search(request: Request, q: str = Query(..., min_length=1, max_length=MAX_SEARCH_QUERY)):
     from app import database, tag_utils
     if await _catalog_active():
         from app.catalog import views, store
@@ -2053,7 +2058,7 @@ _BROAD_PAGE_SIZE = 30
 
 @router.get("/api/search/broad")
 async def search_broad(
-    q: str = Query(..., min_length=1),
+    q: str = Query(..., min_length=1, max_length=MAX_SEARCH_QUERY),
     types: str = Query("track,album"),
     page: int = Query(0, ge=0),
 ):

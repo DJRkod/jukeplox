@@ -472,3 +472,15 @@ async def test_loose_comparison_does_not_match_a_different_title(db):
     await _seed([_t("t1", "Heart-Shaped Boxes", "Velvet Static")])
     row = await _one({"title": "Heart-Shaped Box!", "artist": "Velvet Static"})
     assert row["state"] == match.UNAVAILABLE
+
+
+def test_whitespace_padded_rows_are_collapsed_before_matching():
+    """Rows are guest input; a thousand all-whitespace titles and artists must
+    not stall the event loop."""
+    import time
+    from app.playlist.match import _Entry
+    pad = "a" + " " * 510 + "b"
+    started = time.perf_counter()
+    entries = [_Entry({"title": pad, "artist": pad, "artists": [pad]}) for _ in range(1000)]
+    assert time.perf_counter() - started < 1.0
+    assert entries[0].title == "a b" and entries[0].artist == "a b"

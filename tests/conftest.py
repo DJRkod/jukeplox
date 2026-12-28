@@ -221,6 +221,15 @@ def anon_client():
 
 
 @pytest.fixture(autouse=True)
+def _fresh_youtube_rate_limit():
+    """Every test starts with empty per-guest YouTube link buckets; the test
+    client always connects from the same address."""
+    from app.api import playlist as _playlist_api
+    _playlist_api._reset_youtube_rate_limit()
+    yield
+
+
+@pytest.fixture(autouse=True)
 def _fresh_write_tx_lock():
     """Re-mint database._write_tx_lock per test. asyncio.Lock binds to the
     event loop active at first use (same lifecycle issue as the probe

@@ -409,7 +409,7 @@ def _json_playlist(obj) -> ParsedPlaylist | None:
 def _parse_json(text: str) -> list[ParsedPlaylist]:
     try:
         doc = json.loads(text)
-    except ValueError as exc:
+    except (ValueError, RecursionError) as exc:  # RecursionError: very deep nesting
         raise PlaylistParseError("unreadable", UNREADABLE_MESSAGE) from exc
 
     if isinstance(doc, dict) and isinstance(doc.get("playlists"), list):
@@ -471,7 +471,7 @@ def _parse_zip(data: bytes) -> list[ParsedPlaylist]:
                 with archive.open(info) as member:
                     raw = member.read(MAX_BYTES + 1)
             except (zipfile.BadZipFile, NotImplementedError, RuntimeError,
-                    zlib.error, EOFError) as exc:
+                    zlib.error, EOFError, ValueError) as exc:  # ValueError: undecodable member name
                 raise PlaylistParseError("unreadable", UNREADABLE_MESSAGE) from exc
             total += len(raw)
             if len(raw) > MAX_BYTES or total > ZIP_TOTAL_FACTOR * MAX_BYTES:
@@ -508,10 +508,17 @@ def parse_export(data: bytes) -> list[ParsedPlaylist]:
     """
     if len(data) > MAX_BYTES:
         raise PlaylistParseError("too_large", TOO_LARGE_MESSAGE)
-    if data.startswith(_ZIP_SIGNATURE):
-        return _parse_zip(data)
-    text = _decode(data)
-    stripped = text.lstrip()
-    if stripped[:1] in ("{", "["):
-        return _parse_json(stripped)
-    return _parse_csv(text)
+    try:
+        if data.startswith(_ZIP_SIGNATURE):
+            return _parse_zip(data)
+        text = _decode(data)
+        stripped = text.lstrip()
+        if stripped[:1] in ("{", "["):
+            return _parse_json(stripped)
+        return _parse_csv(text)
+    except PlaylistParseError:
+        raise
+    except Exception as exc:
+        # The input is a stranger's file: any failure the parsers did not
+        # anticipate is still just an unreadable file, never a server error.
+        raise PlaylistParseError("unreadable", UNREADABLE_MESSAGE) from exc

@@ -357,3 +357,61 @@ def test_the_host_scan_catches_a_planted_literal():
     planted = {str(_YT_CLIENT): "httpx " + _YT_API_HOST,
                "app/api/playlist.py": f'URL = "https://{_YT_API_HOST}/youtube/v3"'}
     assert _api_host_offenders(planted) == ["app/api/playlist.py"]
+
+
+# ── security review follow-ups ────────────────────────────────────────────────
+
+def test_a_deeply_nested_upload_is_a_400_not_a_server_error(client):
+    resp = _upload(client, "nested.json", b"[" * 100000)
+    assert resp.status_code == 400
+    assert resp.json()["detail"]["category"] == "unreadable"
+
+
+def test_an_upload_declaring_more_than_the_cap_is_refused_before_it_is_read(client):
+    from app.playlist.parse import MAX_BYTES
+    with patch("starlette.requests.Request.form") as form:
+        resp = client.post("/api/playlist/import", content=b"x",
+                           headers={"content-type": "multipart/form-data; boundary=b",
+                                    "content-length": str(MAX_BYTES + 10 * 1024 * 1024)})
+    assert resp.status_code == 413
+    assert resp.json()["detail"]["category"] == "too_large"
+    form.assert_not_called()
+
+
+def test_an_upload_without_a_declared_length_is_refused(client):
+    def chunks():
+        yield b"--b\r\n"
+    with patch("starlette.requests.Request.form") as form:
+        resp = client.post("/api/playlist/import", content=chunks(),
+                           headers={"content-type": "multipart/form-data; boundary=b"})
+    assert resp.status_code == 411
+    form.assert_not_called()
+
+
+def test_a_hidden_tab_refuses_an_upload_before_reading_it(client):
+    with patch("app.api.playlist._playlist_hidden_from", AsyncMock(return_value=True)), \
+         patch("starlette.requests.Request.form") as form:
+        resp = client.post("/api/playlist/import", content=b"x",
+                           headers={"content-type": "multipart/form-data; boundary=b",
+                                    "content-length": "999999999"})
+    assert resp.status_code == 403
+    form.assert_not_called()
+
+
+def test_a_guest_gets_five_link_reads_a_minute(client):
+    from app.api.playlist import _YOUTUBE_RATE_MAX
+    for _ in range(_YOUTUBE_RATE_MAX):
+        resp, _reader = _yt(client, YT_LINK)
+        assert resp.status_code == 200
+    resp, reader = _yt(client, YT_LINK)
+    assert resp.status_code == 429
+    assert resp.json()["detail"]["category"] == "rate_limited"
+    reader.assert_not_awaited()
+
+
+def test_the_hosts_own_link_reads_are_not_limited(client):
+    from app.api.playlist import _YOUTUBE_RATE_MAX
+    with patch("app.api.playlist._viewer_is_admin", AsyncMock(return_value=True)):
+        for _ in range(_YOUTUBE_RATE_MAX + 2):
+            resp, _reader = _yt(client, YT_LINK)
+            assert resp.status_code == 200

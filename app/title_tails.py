@@ -17,17 +17,20 @@ import re
 # any further words after it ("Remastered 2019", "2011 Remaster",
 # "Live at Pier 9", "Radio Edit", "Mono Version", "Deluxe Edition").
 _VOCAB = r"(?:remaster(?:ed)?|live|radio edit|version|mix|mono|stereo|deluxe)"
+# Each alternative may only start where a whitespace run starts: without the
+# (?<!\s) lookbehind a long run of spaces makes every search quadratic, and a
+# guest controls the titles and queries these run on.
 _VERSION_TAIL = re.compile(
-    r"\s+-\s+(?:\d{4}\s+)?" + _VOCAB + r"\b.*$"
-    r"|\s*[(\[]\s*(?:\d{4}\s+)?" + _VOCAB + r"\b[^()\[\]]*[)\]]\s*$"
+    r"(?<!\s)\s+-\s+(?:\d{4}\s+)?" + _VOCAB + r"\b.*$"
+    r"|(?<!\s)\s*[(\[]\s*(?:\d{4}\s+)?" + _VOCAB + r"\b[^()\[\]]*[)\]]\s*$"
 )
 
 # Featured-artist group: a trailing "feat. X" / "ft. X" / "featuring X", bare
 # or bracketed, in a title or an artist credit.
 FEAT_WORD = r"(?:feat\.?|ft\.?|featuring)"
 _FEAT_TAIL = re.compile(
-    r"\s*[(\[]\s*" + FEAT_WORD + r"\s+[^()\[\]]*[)\]]\s*$"
-    r"|\s+" + FEAT_WORD + r"\s+.*$"
+    r"(?<!\s)\s*[(\[]\s*" + FEAT_WORD + r"\s+[^()\[\]]*[)\]]\s*$"
+    r"|(?<!\s)\s+" + FEAT_WORD + r"\s+.*$"
 )
 
 

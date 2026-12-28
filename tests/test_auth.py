@@ -309,3 +309,32 @@ def test_plex_admin_user_key_removed():
     """_PLEX_ADMIN_USER_KEY constant no longer exists in plex_oauth."""
     from app.auth import plex_oauth
     assert not hasattr(plex_oauth, "_PLEX_ADMIN_USER_KEY")
+
+
+# ── automatic sign-in re-checks the password under the write lock ─────────────
+
+async def test_auto_session_is_created_while_the_password_is_off(db):
+    await local_auth.set_password("abc")
+    await database.set_setting("setup_complete", "1")
+    caller = await session_mgr.create_session()
+    await local_auth.disable_password(caller)
+    token = await session_mgr.create_auto_session()
+    assert token and await session_mgr.validate_session(token) is True
+
+
+async def test_auto_session_loses_the_race_with_turning_the_password_on(db):
+    """The page read "off", then the owner turned the password on before the
+    session was written: no session may survive."""
+    await local_auth.set_password("abc")
+    await database.set_setting("setup_complete", "1")
+    owner = await session_mgr.create_session()
+    await local_auth.disable_password(owner)
+    await local_auth.replace_password("jam", owner)
+    assert await session_mgr.create_auto_session() is None
+    rows = [r async for r in await database._conn().execute("SELECT token FROM admin_sessions")]
+    assert [r["token"] for r in rows] == [owner]
+
+
+async def test_no_auto_session_before_setup(db):
+    await database.set_setting("admin_password_enabled", "0")
+    assert await session_mgr.create_auto_session() is None

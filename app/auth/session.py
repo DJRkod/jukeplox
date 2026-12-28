@@ -20,6 +20,15 @@ async def create_session() -> str:
     return token
 
 
+async def create_auto_session() -> str | None:
+    """An automatic sign-in session, or None if the password was turned on
+    in the meantime."""
+    token = secrets.token_hex(32)
+    if await database.create_auto_session(token, _now_str(), _expires_str()):
+        return token
+    return None
+
+
 async def validate_session(token: str) -> bool:
     session = await database.get_session(token)
     if not session:
