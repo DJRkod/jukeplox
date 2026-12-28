@@ -5618,7 +5618,7 @@ def test_active_tab_is_re_revealed_on_width_change_and_admin_strip_never_orphans
     2026-12-23). The reveal is the shared nudge; it runs only when the viewport
     WIDTH changed, so a mobile URL bar collapsing during a scroll leaves a
     hand-scrolled strip alone. The admin grid is bounded to the widths where
-    the orphan happens."""
+    one row cannot fit; wider screens widen the page so it does."""
     browse = BROWSE_JS.read_text(encoding="utf-8")
     assert "function _revealTab(btn)" in browse
     pane = browse[browse.index("function _showPane(viewId)"):]
@@ -5627,10 +5627,19 @@ def test_active_tab_is_re_revealed_on_width_change_and_admin_strip_never_orphans
     mount = browse[browse.index("function mountBrowser("):browse.index("function mountBrowser(") + 8000]
     assert "addEventListener('resize'" in mount and "innerWidth" in mount and "_revealTab(" in mount
     admin = ADMIN_TEMPLATE.read_text(encoding="utf-8")
-    assert re.search(r"@media \(min-width: 1024px\)\s*\{[^}]*\.admin-shell #tabs\s*\{[^}]*grid", admin, re.S), (
-        "from 1024px up the admin strip is a balanced grid: the browse panel is capped, so one row never fits")
-    assert "max-width: 1280px" not in admin[admin.index(".admin-shell #tabs {"):admin.index(".admin-shell .tab {")], (
-        "an upper bound orphaned Radio again at every width above it (rig review 2026-12-24)")
+    # A 1440p screen showed the ten tabs as two rows of five (owner report
+    # 2026-12-28): the page was capped at 1280px, so the browse panel never
+    # grew past ~808px while one row needs ~820px of strip. The Jukebox view's
+    # cap now lets a wide screen give browse the room, and the balanced grid covers only the
+    # widths below that, where one row still cannot fit.
+    cap = re.search(r"@media \(min-width: 960px\)\s*\{[^}]*\}\s*(?:/\*.*?\*/\s*)?main:has\(#pview-jukebox\.active\) \{ max-width: (\d+)px; \}", admin, re.S)
+    assert cap and int(cap.group(1)) >= 1600, (
+        "a wide screen must widen the browse panel enough for the ten tabs on one row")
+    grid = re.search(r"@media \(min-width: 1024px\) and \(max-width: (\d+)px\)\s*\{[^}]*\.admin-shell #tabs\s*\{[^}]*grid",
+                     admin, re.S)
+    assert grid, "the balanced five-column grid is bounded above, so wide screens keep one row"
+    assert 1280 < int(grid.group(1)) < int(cap.group(1)), (
+        "the grid stops below the page cap: between 1024px and its bound one row cannot fit, so it balances 5+5")
     # A tapped tab at the strip's right edge is revealed too, after the view
     # switch has shown the docked gear.
     assert "_strip.addEventListener('click'" in mount and "requestAnimationFrame(() => _revealTab(t))" in mount
