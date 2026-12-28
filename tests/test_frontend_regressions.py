@@ -6418,3 +6418,28 @@ def test_release_type_sections_order_labels_and_fallback_node_vm():
         "Albums", "EPs", "Singles", "Live", "Remix", "Compilations", "Soundtracks",
         "DJ Mixes", "Mixtapes", "Demos", "Spoken Word", "Appears On"]
     assert dict((k, n) for k, _, n in got)["album"] == 2   # None reads as an album
+
+
+# ── Optional admin password: Setup row and login page copy ────────────────────
+
+LOGIN_TEMPLATE = ROOT / "app/templates/admin/login.html"
+
+
+def test_login_setup_form_has_no_minimum_length_or_no_reset_copy():
+    html = LOGIN_TEMPLATE.read_text(encoding="utf-8")
+    assert 'minlength="12"' not in html
+    assert "12 characters" not in html and "12+" not in html
+    assert "no reset" not in html
+
+
+def test_setup_has_the_admin_password_toggle_and_reset_row():
+    html = ADMIN_TEMPLATE.read_text(encoding="utf-8")
+    assert 'id="admin-password-enabled"' in html
+    toggle_row = html[html.index('id="admin-password-enabled"'):]
+    toggle_row = toggle_row[:toggle_row.index("</div>")]
+    assert 'class="field-note"' in toggle_row, "the turn-off risk note sits beside the toggle"
+    settings = html[html.index('<section id="settings">'):]
+    settings = settings[:settings.index("</section>")]
+    assert settings.count('autocomplete="new-password"') == 2
+    # Hidden, never removed: app.js binds the Sign out link unconditionally.
+    assert 'id="logout-link"' in html

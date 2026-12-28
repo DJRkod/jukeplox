@@ -65,26 +65,90 @@ def test_setup_still_works(client):
     assert resp.json() == {"ok": True}
 
 
-# ── 12-char minimum (fresh-install audit F4: docs promised it, code now keeps it) ──
+# ── Password rule: no minimum length, not empty, at most 72 bytes ─────────────
 
-def test_setup_rejects_password_under_12_chars(client):
+def test_setup_accepts_a_three_character_password(client):
+    with patch("app.database.get_setting", AsyncMock(return_value=None)), \
+         patch("app.auth.local.set_password", AsyncMock()), \
+         patch("app.database.set_setting", AsyncMock()), \
+         patch("app.auth.session.create_session", AsyncMock(return_value="tok")), \
+         patch("app.config.settings") as ms:
+        ms.cookie_secure = False
+        resp = client.post("/admin/auth/setup", json={"password": "abc"})
+    assert resp.status_code == 200
+
+
+@pytest.mark.parametrize("password", ["", "x" * 73])
+def test_setup_rejects_empty_or_over_long_password(client, password):
     with patch("app.database.get_setting", AsyncMock(return_value=None)):
-        resp = client.post("/admin/auth/setup", json={"password": "elevenchars"})
-    assert resp.status_code == 422   # 11 chars — Pydantic min_length=12
+        resp = client.post("/admin/auth/setup", json={"password": password})
+    assert resp.status_code == 422
 
 
-def test_change_password_rejects_short_new_password(authed_client):
-    with patch("app.auth.local.verify_password", AsyncMock(return_value=True)):
-        resp = authed_client.post(
-            "/admin/auth/change-password",
-            json={"current_password": "old", "new_password": "elevenchars"},
-        )
-    assert resp.status_code == 422   # new_password gated; current_password is not
+def test_login_rejects_over_long_password_instead_of_erroring(client):
+    resp = client.post("/admin/auth/login/local", json={"password": "x" * 73})
+    assert resp.status_code == 422
+
+
+def test_change_password_route_is_gone(authed_client):
+    resp = authed_client.post(
+        "/admin/auth/change-password",
+        json={"current_password": "old", "new_password": "new"},
+    )
+    assert resp.status_code in (404, 405)
+
+
+# ── Set a new password (turn on / reset) and turn the password off ────────────
+
+def test_set_password_passes_the_callers_session(authed_client):
+    replace = AsyncMock(return_value=True)
+    with patch("app.auth.local.replace_password", replace):
+        resp = authed_client.post("/admin/auth/password", json={"password": "jam"})
+    assert resp.status_code == 200
+    assert resp.json() == {"ok": True}
+    replace.assert_awaited_once_with("jam", "valid-token")
+    assert "jukeplox_session" not in resp.headers.get("set-cookie", "")
+
+
+def test_set_password_requires_a_session(client):
+    resp = client.post("/admin/auth/password", json={"password": "jam"})
+    assert resp.status_code == 401
+
+
+@pytest.mark.parametrize("password", ["", "x" * 73])
+def test_set_password_rejects_empty_or_over_long(authed_client, password):
+    resp = authed_client.post("/admin/auth/password", json={"password": password})
+    assert resp.status_code == 422
+
+
+def test_set_password_refused_when_the_session_was_just_signed_out(authed_client):
+    with patch("app.auth.local.replace_password", AsyncMock(return_value=False)):
+        resp = authed_client.post("/admin/auth/password", json={"password": "jam"})
+    assert resp.status_code == 401
+
+
+def test_disable_passes_the_callers_session(authed_client):
+    disable = AsyncMock(return_value=True)
+    with patch("app.auth.local.disable_password", disable):
+        resp = authed_client.post("/admin/auth/password/disable")
+    assert resp.status_code == 200
+    disable.assert_awaited_once_with("valid-token")
+
+
+def test_disable_requires_a_session(client):
+    resp = client.post("/admin/auth/password/disable")
+    assert resp.status_code == 401
+
+
+def test_disable_refused_when_the_session_was_just_signed_out(authed_client):
+    with patch("app.auth.local.disable_password", AsyncMock(return_value=False)):
+        resp = authed_client.post("/admin/auth/password/disable")
+    assert resp.status_code == 401
 
 
 def test_login_accepts_short_legacy_password(client):
     # Upgrade safety: an existing install with a pre-enforcement short password
-    # must still log in — only setup/change gate on length, never login.
+    # must still log in; login has no minimum length.
     with patch("app.auth.local.has_password", AsyncMock(return_value=True)), \
          patch("app.auth.local.verify_password", AsyncMock(return_value=True)), \
          patch("app.database.set_setting", AsyncMock()), \

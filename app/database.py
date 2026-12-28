@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import sqlite3
+from datetime import UTC, datetime
 
 import aiosqlite
 
@@ -559,13 +560,18 @@ async def get_setting(key: str, default: str | None = None) -> str | None:
         return row["value"] if row else default
 
 
-async def set_setting(key: str, value: str) -> None:
-    db = _conn()
+async def _upsert_setting(db, key: str, value: str) -> None:
+    """Write one setting without committing, so it can join a transaction."""
     await db.execute(
         "INSERT INTO settings (key, value) VALUES (?, ?) "
         "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
         (key, value),
     )
+
+
+async def set_setting(key: str, value: str) -> None:
+    db = _conn()
+    await _upsert_setting(db, key, value)
     await db.commit()
 
 
@@ -1133,10 +1139,45 @@ async def delete_expired_sessions(now: str) -> None:
     await db.commit()
 
 
-async def delete_all_sessions() -> None:
+ADMIN_PASSWORD_ENABLED_KEY = "admin_password_enabled"
+
+
+async def get_admin_password_enabled() -> bool:
+    return await get_setting(ADMIN_PASSWORD_ENABLED_KEY) != "0"
+
+
+async def apply_admin_auth_change(
+    keep_token: str, updates: dict[str, str], *, sign_out_others: bool,
+) -> bool:
+    """Write auth settings on behalf of a signed-in caller, in one transaction.
+
+    The caller's session is re-checked inside the transaction, so a browser
+    that another browser has just signed out cannot still flip the password
+    state. Returns False, changing nothing, when that session is missing or
+    expired.
+    """
+    now = datetime.now(UTC).isoformat()
     db = _conn()
-    await db.execute("DELETE FROM admin_sessions")
-    await db.commit()
+    async with _write_tx_lock:
+        await _begin_immediate(db, "apply_admin_auth_change")
+        try:
+            async with db.execute(
+                "SELECT 1 FROM admin_sessions WHERE token = ? AND expires_at > ?",
+                (keep_token, now),
+            ) as cur:
+                if await cur.fetchone() is None:
+                    await db.rollback()
+                    return False
+            for key, value in updates.items():
+                await _upsert_setting(db, key, value)
+            if sign_out_others:
+                await db.execute(
+                    "DELETE FROM admin_sessions WHERE token != ?", (keep_token,))
+            await db.commit()
+            return True
+        except BaseException:
+            await db.rollback()
+            raise
 
 
 # ── queue state ───────────────────────────────────────────────────────────────

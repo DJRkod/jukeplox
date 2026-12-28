@@ -219,6 +219,8 @@
       border-top: 1px solid var(--border); }
     #settings .settings-subhead:first-of-type { margin-top: .35rem; padding-top: 0; border-top: none; }
     #settings .panel-row { align-items: flex-start; }
+    /* .panel-row's display:flex would otherwise beat the hidden attribute. */
+    #admin-new-password-row[hidden] { display: none; }
     /* The static save-mode cue (`instant` / `needs save`) sits inside this
        leading label. With a plain min-width the tag pushes past it, so every
        row's controls start at a different x and the control column goes
@@ -1285,6 +1287,29 @@
         </div>
       </div>
       <button class="btn btn-primary btn-sm" id="btn-save-settings">Save Settings</button>
+      <!-- Optional admin password: saves through its own routes, not Save
+           Settings, so it sits below that button. -->
+      <div class="settings-subhead">Admin access</div>
+      <div class="panel-row" data-save-mode="instant">
+        <label>Admin password:</label>
+        <div class="radio-group">
+          <label><input type="checkbox" id="admin-password-enabled" checked> Require a password to open this page</label>
+          <button type="button" class="info-i" title="On by default. While it is off, a device on your network that opens this page is signed straight in; guests' own pages are unchanged. Turning it back on asks for a new password and signs every other browser out. Keep it on if the jukebox is reachable through a reverse proxy, tunnel or port forward. Locked out? The install guide has a command that turns it off from the host.">&#9432;</button>
+          <span class="field-note">(when off, anyone on your network who opens this page gets full admin control)</span>
+        </div>
+      </div>
+      <div class="panel-row" id="admin-new-password-row">
+        <label for="admin-new-password" id="admin-new-password-label">Reset password:</label>
+        <div class="radio-group">
+          <input id="admin-new-password" type="password" autocomplete="new-password"
+                 placeholder="New password" aria-label="New admin password" style="width:180px;max-width:100%">
+          <input id="admin-confirm-password" type="password" autocomplete="new-password"
+                 placeholder="Confirm" aria-label="Confirm new admin password" style="width:180px;max-width:100%">
+          <button type="button" class="btn btn-primary btn-sm" id="btn-admin-password-save">Save password</button>
+          <button type="button" class="btn btn-sm btn-secondary" id="btn-admin-password-cancel" hidden>Cancel</button>
+          <div id="admin-password-error" class="reject-detail" role="alert" hidden></div>
+        </div>
+      </div>
     </section>
 
     <!-- Pattern Matching (2026-06-10 pattern-rules plan U4). Rows are
@@ -1330,7 +1355,7 @@
       </div>
     </section>
 
-    <div class="logout"><a href="#" id="logout-link">Sign out</a></div>
+    <div class="logout"{% if auto_sign_in %} hidden{% endif %}><a href="#" id="logout-link">Sign out</a></div>
   </div>
 </main>
 

@@ -100,6 +100,86 @@ async def test_clean_expired_removes_old_sessions(db):
     assert await session_mgr.validate_session(token) is False
 
 
+# ── optional admin password ───────────────────────────────────────────────────
+
+async def _expired_session(token: str) -> None:
+    await database.create_session(token, "2020-01-01T00:00:00+00:00",
+                                  "2020-01-01T08:00:00+00:00")
+
+
+async def test_password_enabled_reads_on_when_never_set(db):
+    assert await local_auth.password_enabled() is True
+
+
+async def test_setup_password_writes_the_flag_on(db):
+    await local_auth.set_password("abc")
+    assert await database.get_setting("admin_password_enabled") == "1"
+
+
+async def test_disable_keeps_hash_and_setup_complete(db):
+    await local_auth.set_password("abc")
+    await database.set_setting("setup_complete", "1")
+    caller = await session_mgr.create_session()
+
+    assert await local_auth.disable_password(caller) is True
+
+    assert await local_auth.password_enabled() is False
+    assert await local_auth.verify_password("abc") is True
+    assert await database.get_setting("setup_complete") == "1"
+    assert await session_mgr.validate_session(caller) is True
+
+
+async def test_disable_refused_for_unknown_caller(db):
+    await local_auth.set_password("abc")
+    assert await local_auth.disable_password("not-a-session") is False
+    assert await local_auth.password_enabled() is True
+
+
+async def test_replace_password_turns_on_and_signs_out_everyone_else(db):
+    await local_auth.set_password("old")
+    caller = await session_mgr.create_session()
+    other_b = await session_mgr.create_session()
+    other_c = await session_mgr.create_session()
+    await local_auth.disable_password(caller)
+
+    assert await local_auth.replace_password("jam", caller) is True
+
+    assert await local_auth.verify_password("jam") is True
+    assert await local_auth.verify_password("old") is False
+    assert await local_auth.password_enabled() is True
+    assert await session_mgr.validate_session(caller) is True
+    assert await session_mgr.validate_session(other_b) is False
+    assert await session_mgr.validate_session(other_c) is False
+
+
+async def test_replace_password_refused_for_expired_caller(db):
+    await local_auth.set_password("old")
+    await _expired_session("stale")
+    other = await session_mgr.create_session()
+
+    assert await local_auth.replace_password("jam", "stale") is False
+
+    assert await local_auth.verify_password("old") is True
+    assert await session_mgr.validate_session(other) is True
+
+
+async def test_replace_password_refused_for_unknown_caller(db):
+    await local_auth.set_password("old")
+    assert await local_auth.replace_password("jam", "nobody") is False
+    assert await local_auth.verify_password("old") is True
+
+
+@pytest.mark.parametrize("plain", ["abc", "a", "é" * 36])
+def test_password_rule_accepts(plain):
+    assert local_auth.check_new_password(plain) == plain
+
+
+@pytest.mark.parametrize("plain", ["", "x" * 73, "é" * 37])
+def test_password_rule_rejects(plain):
+    with pytest.raises(ValueError):
+        local_auth.check_new_password(plain)
+
+
 # ── plex_oauth.complete_flow() ────────────────────────────────────────────────
 
 def _patch_flow(monkeypatch, *, servers, reconcile=None):

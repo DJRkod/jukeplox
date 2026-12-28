@@ -1314,6 +1314,53 @@ def test_list_sources_fails_open_when_veto_unreadable(client, mock_state):
                                        "status": None, "status_checked_at": None}]
 
 
+def _issue_pin(client, pin_id=123, client_id="cid"):
+    """Start a connect flow through the real route so the server records the PIN."""
+    pin = {"id": pin_id, "code": "ABCD", "client_id": client_id,
+           "auth_url": "https://app.plex.tv/auth"}
+    with patch("app.plex.auth.generate_pin", AsyncMock(return_value=pin)):
+        assert client.get("/admin/plex/connect/pin").status_code == 200
+
+
+def test_plex_poll_refuses_a_pin_this_server_never_issued(client, mock_state):
+    """A cross-site page can steer a signed-in browser through this GET, so
+    the poll must not adopt an account token for a PIN someone else made."""
+    stored = AsyncMock()
+    with patch("app.plex.auth.poll_pin", AsyncMock(return_value="ATTACKER-TOKEN")), \
+         patch("app.database.set_plex_account_token", stored):
+        resp = client.get("/admin/plex/connect/poll/987654?client_id=elsewhere")
+    assert resp.status_code == 404
+    stored.assert_not_awaited()
+
+
+def test_plex_poll_refuses_an_issued_pin_with_another_client_id(client, mock_state):
+    _issue_pin(client)
+    stored = AsyncMock()
+    with patch("app.plex.auth.poll_pin", AsyncMock(return_value="TOKEN")), \
+         patch("app.database.set_plex_account_token", stored):
+        resp = client.get("/admin/plex/connect/poll/123?client_id=other")
+    assert resp.status_code == 404
+    stored.assert_not_awaited()
+
+
+def test_plex_poll_refuses_an_issued_pin_after_it_expires(client, mock_state):
+    import app.auth.plex_oauth as plex_oauth
+    _issue_pin(client, pin_id=4242)
+    later = plex_oauth.time.monotonic() + plex_oauth._ISSUED_TTL_S + 1
+    with patch("app.auth.plex_oauth.time.monotonic", return_value=later), \
+         patch("app.plex.auth.poll_pin", AsyncMock(return_value=None)):
+        resp = client.get("/admin/plex/connect/poll/4242?client_id=cid")
+    assert resp.status_code == 404
+
+
+def test_plex_poll_of_an_issued_pending_pin_reports_unresolved(client, mock_state):
+    _issue_pin(client)
+    with patch("app.plex.auth.poll_pin", AsyncMock(return_value=None)):
+        resp = client.get("/admin/plex/connect/poll/123?client_id=cid")
+    assert resp.status_code == 200
+    assert resp.json() == {"resolved": False}
+
+
 def test_plex_poll_reports_the_reconcile_result_not_a_table_diff(client, mock_state):
     """Source-health plan U2 / KTD1: the poll consumes the connect-origin
     reconcile result. Veto clear, owned-library seeding and the fresh-install
@@ -1328,6 +1375,7 @@ def test_plex_poll_reports_the_reconcile_result_not_a_table_diff(client, mock_st
          patch("app.api.admin._enable_new_source_libraries", seed), \
          patch("app.state.trigger_catalog_refresh", MagicMock()) as trig, \
          patch("app.state.invalidate_plex_client", MagicMock()):
+        _issue_pin(client)
         resp = client.get("/admin/plex/connect/poll/123?client_id=cid")
     assert resp.status_code == 200
     assert resp.json() == {"resolved": True, "added": ["B"], "returned": ["R"],
@@ -1339,6 +1387,7 @@ def test_plex_poll_reports_the_reconcile_result_not_a_table_diff(client, mock_st
 
 def test_plex_poll_unresolved_pin(client, mock_state):
     with patch("app.api.admin.plex_oauth.complete_flow", AsyncMock(return_value=None)):
+        _issue_pin(client)
         resp = client.get("/admin/plex/connect/poll/123?client_id=cid")
     assert resp.status_code == 200
     assert resp.json() == {"resolved": False}
@@ -1348,6 +1397,7 @@ def test_plex_poll_response_carries_no_token(client, mock_state):
     from app.plex import health
     outcome = health.ReconcileResult(added=["B"], changed_tokens=["A"])
     with patch("app.api.admin.plex_oauth.complete_flow", AsyncMock(return_value=outcome)):
+        _issue_pin(client)
         resp = client.get("/admin/plex/connect/poll/123?client_id=cid")
     body = resp.json()
     assert "changed_tokens" not in body  # ids only ever leave as counts elsewhere
@@ -4307,6 +4357,34 @@ def test_get_settings_echoes_guest_radio_control(client, mock_state):
     with patch("app.database.get_setting", AsyncMock(return_value=None)):
         resp = client.get("/admin/settings")
     assert resp.json()["guest_radio_control"] is False
+
+
+def test_get_settings_echoes_the_admin_password_flag(client, mock_state):
+    """Unset reads as on; only a stored "0" is off. The test client is not a
+    LAN address, so it would not be signed in automatically."""
+    with patch("app.database.get_setting", AsyncMock(return_value=None)):
+        body = client.get("/admin/settings").json()
+    assert body["admin_password_enabled"] is True
+    assert body["admin_auto_sign_in"] is False
+    store = {"admin_password_enabled": "0", "setup_complete": "1"}
+    async def fake_get(key, default=None): return store.get(key, default)
+    with patch("app.database.get_setting", AsyncMock(side_effect=fake_get)):
+        body = client.get("/admin/settings").json()
+    assert body["admin_password_enabled"] is False
+    assert body["admin_auto_sign_in"] is False
+
+
+def test_get_settings_reports_auto_sign_in_for_a_lan_request(mock_state):
+    from fastapi.testclient import TestClient
+    from app.main import app
+    store = {"admin_password_enabled": "0", "setup_complete": "1"}
+    async def fake_get(key, default=None): return store.get(key, default)
+    c = TestClient(app, raise_server_exceptions=True, base_url="http://192.168.1.20",
+                   client=("192.168.1.30", 50000))
+    c.cookies.set("jukeplox_session", "valid-token")
+    with patch("app.database.get_setting", AsyncMock(side_effect=fake_get)):
+        body = c.get("/admin/settings").json()
+    assert body["admin_auto_sign_in"] is True
 
 
 def test_settings_guest_radio_control_requires_auth(anon_client, mock_session):

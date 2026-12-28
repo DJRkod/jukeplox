@@ -85,7 +85,7 @@ docker run -d --name jukeplox \
 ```
 
 1. Replace `192.168.1.50` with your LAN IP (`hostname -I`). **Casting fails silently if `BIND_HOST` is wrong.** The `/etc/localtime` mount makes the container follow your clock, so the daily Plex sweep runs at the hour you set (the image itself is UTC; `-e TZ=Europe/London` works too).
-2. Open `http://<IP>` → set an admin password (**≥12 chars, no reset**) → add a source under **Setup → Libraries** (Plex, Jellyfin, or a local folder) → pick a speaker under **Setup → Output**.
+2. Open `http://<IP>` → set an admin password (no minimum length; reset it or turn it off later in **Setup**) → add a source under **Setup → Libraries** (Plex, Jellyfin, or a local folder) → pick a speaker under **Setup → Output**.
 3. Share `http://<IP>` with guests.
 
 Flags: `--network host` finds speakers · `BIND_HOST` lets Chromecast/DLNA pull audio.
@@ -386,6 +386,11 @@ A `--source` or `--prefix` install prints its own re-run command at the end of e
 
 - **Security:** host networking exposes the admin port on all interfaces. Run on a trusted
   LAN; firewall the port if the box is internet-reachable — guest pages need no login.
+  With the admin password turned off, anyone on your network who opens `/admin` gets full
+  admin control; keep it on if the box is reachable through a reverse proxy or the internet.
+- **Locked out of admin:** `docker exec jukeplox python -m app.auth.recover` turns the
+  password off; then open `/admin` from your network and set a new one in **Setup**. Native
+  install: `sudo -u jukeplox sh -c 'set -a; . /etc/jukeplox/env; cd /opt/jukeplox/app && exec /opt/jukeplox/venv/bin/python -m app.auth.recover'`.
   Reporting a vulnerability: [`SECURITY.md`](SECURITY.md).
 - **Contributing / issues:** [`CONTRIBUTING.md`](CONTRIBUTING.md) (this is an LLM-maintained project).
 - **TrueNAS Scale:** install via the Apps UI — see `TrueNAS-README.md`.

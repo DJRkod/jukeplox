@@ -46,7 +46,7 @@ not typed as a host path). Jellyfin needs no mount — it's reached over the net
 
 Click **Install** and wait for **Running** (~30s). Open `http://<your-truenas-ip>`, then:
 
-1. Set an admin password — **≥12 chars, no reset** (forgetting it means wiping app data).
+1. Set an admin password — no minimum length. You can reset it, or turn it off, later in **Setup**.
 2. Add a music source under **Setup → Libraries** — Plex (code at plex.tv), Jellyfin
    (sign in), or a local folder (`/music` from step 4). Your own servers' music libraries
    switch on and start indexing automatically (untick any under **Edit libraries…**); a
@@ -79,4 +79,5 @@ Apps → jukeplox → ⋮ → **Edit** → **Update**. With Pull Policy = **Alwa
 - **No Cast/AirPlay devices** — confirm **Host Network** (step 3) and the **D-Bus mount** (step 4). In Logs, `Cannot bind mDNS port 5353 … Falling back to avahi over D-Bus` is **expected** and means discovery works; other avahi/D-Bus errors mean the mount is wrong.
 - **Can't reach the admin page** — use `http://`, not `https://`; the app is on port 80 (`netstat -tlnp | grep ':80 '`).
 - **`docker logs jukeplox` shows nothing** — TrueNAS renames the container; use `docker logs ix-jukeplox-jukeplox-1` (or find it with `docker ps`).
-- **Security** — host networking exposes the admin port on all interfaces. Run on a trusted LAN; firewall the port if the box is internet-reachable — guest pages need no login.
+- **Forgot the admin password** — in a TrueNAS shell run `docker exec ix-jukeplox-jukeplox-1 python -m app.auth.recover` (find the name with `docker ps`). It turns the password off; then open `/admin` from your network and set a new one in **Setup**.
+- **Security** — host networking exposes the admin port on all interfaces. Run on a trusted LAN; firewall the port if the box is internet-reachable — guest pages need no login. With the admin password off, anyone on your network who opens `/admin` gets full admin control; keep it on behind a reverse proxy or if internet-reachable.

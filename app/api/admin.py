@@ -15,7 +15,12 @@ from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel, Field, field_validator
 
-from app.api.auth_routes import require_admin, SESSION_COOKIE
+from app.api.auth_routes import (
+    SESSION_COOKIE,
+    auto_sign_in_allowed,
+    require_admin,
+    start_auto_session,
+)
 from app.api.guest import (
     QueueBatchRequest,
     enabled_libraries,
@@ -53,6 +58,8 @@ page_router = APIRouter(tags=["admin-pages"])
 async def admin_login_page(request: Request):
     from app import database
     setup_required = not bool(await database.get_setting("setup_complete"))
+    if not setup_required and await auto_sign_in_allowed(request):
+        return RedirectResponse(url="/admin")
     # Cache-Control: no-cache on every HTML page (2026-07-17 ce-debug): the
     # ?v=<sha> asset buster only fires if the HTML referencing it is fresh —
     # header-less pages let browsers pin a stale JS bundle across deploys.
@@ -65,11 +72,17 @@ async def admin_login_page(request: Request):
 async def admin_dashboard_page(request: Request):
     from app.auth import session as session_mgr
     token = request.cookies.get(SESSION_COOKIE)
-    if not token or not await session_mgr.validate_session(token):
+    signed_in = bool(token) and await session_mgr.validate_session(token)
+    auto = await auto_sign_in_allowed(request)
+    if not signed_in and not auto:
         return RedirectResponse(url="/admin/login")
     # no-cache: same stale-bundle guard as the login page / guest index.
-    return _templates.TemplateResponse(request, "admin/dashboard.html",
-                                       headers={"Cache-Control": "no-cache"})
+    response = _templates.TemplateResponse(
+        request, "admin/dashboard.html", {"auto_sign_in": auto},
+        headers={"Cache-Control": "no-cache"})
+    if not signed_in:
+        await start_auto_session(response)
+    return response
 
 router = APIRouter(prefix="/admin", tags=["admin"], dependencies=[Depends(require_admin)])
 
@@ -995,7 +1008,12 @@ async def plex_connect_poll(pin_id: int, client_id: str):
     R12/R17), ``new_libraries`` the section keys first seen on already-known
     servers. The table is no longer diffed before and after: under a
     never-delete table a server that left and came back is never "new" to
-    such a diff. Machine ids and section keys only — never a token."""
+    such a diff. Machine ids and section keys only — never a token.
+
+    Only a PIN this server issued is polled: this is a GET, so a cross-site
+    page could otherwise drive it with a PIN of its own."""
+    if not plex_oauth.was_issued(pin_id, client_id):
+        raise HTTPException(status_code=404, detail="Unknown Plex sign-in")
     outcome = await plex_oauth.complete_flow(pin_id, client_id)
     if outcome is None:
         return {"resolved": False}
@@ -2177,7 +2195,7 @@ async def clear_youtube_key():
 
 
 @router.get("/settings")
-async def get_settings():
+async def get_settings(request: Request):
     # Glow-up plan U1: rail/scheme pass through the same resolvers the
     # public endpoint uses — stored 'density' hydrates the Setup radio as
     # Waveform (review fix: second read edge), unknown schemes as gold.
@@ -2214,6 +2232,10 @@ async def get_settings():
         # Unset reads as on; only an explicit "0" turns it off. Consumed server-side
         # in app/api/guest.py (/api/lyrics); the browser never receives the flag.
         "lyrics_contribute_enabled": await database.get_setting("lyrics_contribute_enabled") != "0",
+        # Optional admin password: read-only here; it changes only through
+        # /admin/auth/password[/disable].
+        "admin_password_enabled": await database.get_admin_password_enabled(),
+        "admin_auto_sign_in": await auto_sign_in_allowed(request),
         # Surprise Me (2026-06-17): master on/off (default on) + the source mode
         # that drives the degradation chain.
         "surprise_me_enabled": _resolve_surprise_enabled(
