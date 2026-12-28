@@ -481,6 +481,9 @@ def test_whitespace_padded_rows_are_collapsed_before_matching():
     from app.playlist.match import _Entry
     pad = "a" + " " * 510 + "b"
     started = time.perf_counter()
-    entries = [_Entry({"title": pad, "artist": pad, "artists": [pad]}) for _ in range(1000)]
-    assert time.perf_counter() - started < 1.0
+    # An artist-only row goes through the separator split, the slowest path.
+    entries = [_Entry({"title": pad, "artist": pad}) for _ in range(1000)]
+    listed = [_Entry({"title": pad, "artists": [pad, pad]}) for _ in range(1000)]
+    assert time.perf_counter() - started < 0.5
     assert entries[0].title == "a b" and entries[0].artist == "a b"
+    assert listed[0].artists == ["a b", "a b"]
