@@ -72,6 +72,9 @@ class _FakeSource:
     async def get_tracks(self, key):
         return self._tracks
 
+    async def get_album_release_types(self, key):
+        return None
+
 
 class _FakeRegistry:
     def __init__(self, sources):

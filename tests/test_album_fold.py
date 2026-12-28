@@ -2,7 +2,9 @@
 
 import dataclasses
 
-from app.album_fold import normalized_subtype, resolved_track_counts
+from app.album_fold import (
+    normalized_subtype, resolve_releases, resolved_subtypes, resolved_track_counts,
+)
 from app.models import Album
 
 
@@ -143,3 +145,65 @@ def test_dataclass_and_dict_shapes_agree():
         count=lambda a: a.track_count,
     )
     assert from_dicts == from_albums == [6, 6]
+
+
+# ── release types: a missing type never splits a release ─────────────────────
+
+def _types(items):
+    return resolved_subtypes(
+        items,
+        identity=lambda i: i["id"],
+        subtype=lambda i: i["sub"],
+        count=lambda i: i["n"],
+    )
+
+
+def test_untyped_copy_takes_the_type_of_its_matching_typed_copy():
+    """A Plex Live album and the same album from a source that reports no types."""
+    assert _types([_d("encore", "live", 14), _d("encore", None, 14)]) == ["live", "live"]
+
+
+def test_untyped_copy_matches_by_track_count_among_several_types():
+    """Plex holds the album and its single; the other source's 12-track copy is
+    the album, so it keeps merging with the Plex album as it does today."""
+    got = _types([_d("x", "album", 12), _d("x", "single", 3), _d("x", None, 12)])
+    assert got == ["album", "single", "album"]
+
+
+def test_untyped_copy_that_matches_no_typed_copy_reads_as_album():
+    """A Plex single (3 tracks) and another source's 12-track album stay apart."""
+    assert _types([_d("x", "single", 3), _d("x", None, 12)]) == ["single", "album"]
+
+
+def test_untyped_copy_facing_two_matching_types_joins_neither():
+    """Unknown counts match both a single and a live album: no guess."""
+    got = _types([_d("x", "single", None), _d("x", "live", None), _d("x", None, None)])
+    assert got == ["single", "live", "album"]
+
+
+def test_identity_with_no_types_is_all_album():
+    assert _types([_d("x", None, 9), _d("x", None, None)]) == ["album", "album"]
+
+
+def test_reported_types_are_normalized_and_identities_kept_apart():
+    got = _types([_d("x", " Live ", 9), _d("y", None, 9)])
+    assert got == ["live", "album"]
+
+
+def test_resolve_releases_folds_counts_within_the_resolved_type():
+    """Types resolve first, then the unknown count folds within (identity, type):
+    the untyped copy becomes Live and adopts the Live copy's length."""
+    got = resolve_releases(
+        [_d("encore", "live", 14), _d("encore", None, None), _d("encore", "single", 3)],
+        identity=lambda i: i["id"], subtype=lambda i: i["sub"], count=lambda i: i["n"],
+    )
+    assert got == (["live", "album", "single"], [14, None, 3])
+
+
+
+def test_resolve_releases_untyped_unknown_copy_takes_type_then_count():
+    got = resolve_releases(
+        [_d("encore", "live", 14), _d("encore", None, None)],
+        identity=lambda i: i["id"], subtype=lambda i: i["sub"], count=lambda i: i["n"],
+    )
+    assert got == (["live", "live"], [14, 14])

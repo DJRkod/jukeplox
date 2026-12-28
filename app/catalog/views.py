@@ -13,6 +13,7 @@ so enqueue/stream resolves through the registry, and the catalog identity as
 
 from __future__ import annotations
 
+from app import search_rank
 from app.catalog import store
 from app.models import Album, Artist, Track
 
@@ -103,7 +104,7 @@ async def _track(row: dict, types: dict | None = None) -> Track:
         server_name=(primary["server_name"] if primary else "") or "",
         album_artist=row["album_artist"], album_id=row["album_identity"],
         disc_number=row["disc_number"] or 1, track_number=row["track_number"],
-        holds=hold_list,
+        holds=hold_list, popularity=row.get("popularity"),
     )
 
 
@@ -228,10 +229,21 @@ async def search(query: str) -> dict:
         return any(nq in normalize(v, compiled) for v in values if v)
 
     found_artists = [_artist(r) for r in await store.get_artists() if _hit(r["title"])]
-    found_albums = [await _album(r) for r in await store.get_albums()
-                    if _hit(r["title"], r["artist"])]
+    album_rows = await store.get_albums()
+    found_albums = [await _album(r) for r in album_rows if _hit(r["title"], r["artist"])]
+    base = search_rank.qualifier_base(query)
+    needles = [nq] + ([normalize(base, compiled).strip()] if base else [])
+
+    def _track_hit(*values) -> bool:
+        normed = [normalize(v, compiled) for v in values if v]
+        return any(n in v for v in normed for n in needles if n)
+
     found_tracks = [await _track(r) for r in await store.get_all_tracks()
-                    if _hit(r["title"], r["artist"])]
+                    if _track_hit(r["title"], r["artist"])]
+    album_meta = {r["identity"]: {"track_count": r["track_count"], "year": r["year"],
+                                  "subtype": r.get("subtype")}
+                  for r in album_rows}
+    found_tracks = search_rank.rank_tracks(found_tracks, query, compiled, album_meta)
     genres = [g for g in await database.get_genre_cache() if _hit(g["name"])]
     return {"tracks": found_tracks, "albums": found_albums,
             "artists": found_artists, "genres": genres}

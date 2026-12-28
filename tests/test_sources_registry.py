@@ -52,6 +52,15 @@ async def test_get_album_track_counts_routes_to_owning_source():
     b.get_album_track_counts.assert_not_awaited()
 
 
+async def test_get_album_release_types_routes_to_owning_source():
+    a, b = _fake_source("A"), _fake_source("B")
+    a.get_album_release_types = AsyncMock(return_value={"A:10": "live"})
+    b.get_album_release_types = AsyncMock(return_value={})
+    reg = SourceRegistry([a, b])
+    assert await reg.get_album_release_types("A:section") == {"A:10": "live"}
+    b.get_album_release_types.assert_not_awaited()
+
+
 async def test_unknown_prefix_raises_key_error_and_prefixless_falls_back():
     """Issue #44 / health plan U5: a key whose prefix names NO registered source
     must raise ``KeyError`` (the existing 404 mappers catch it), never route to

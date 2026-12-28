@@ -2561,7 +2561,11 @@ def _build_browse_index_rows(libs_data: list) -> tuple[list[dict], list[dict]]:
     from app.plex.client import browse_base_key
     artist_rows: list[dict] = []
     album_rows: list[dict] = []
-    for server_name, section_key, artists, albums, album_counts in libs_data:
+    from app.album_fold import with_release_type
+    for entry in libs_data:
+        # The sixth field, the library's release-type report, is optional.
+        server_name, section_key, artists, albums, album_counts, release_types = (
+            (*entry, None)[:6])
         for a in artists:
             artist_rows.append({
                 "artist_id": a.id,
@@ -2581,7 +2585,7 @@ def _build_browse_index_rows(libs_data: list) -> tuple[list[dict], list[dict]]:
                 "artist_base_key": browse_base_key(alb.artist),
                 "year": alb.year,
                 "thumb": alb.thumb,
-                "subtype": alb.subtype,
+                "subtype": with_release_type(alb.id, alb.subtype, release_types),
                 "added_at": alb.added_at,
                 # Fill track_count from actual track membership only when the
                 # source left it None: Plex's newer music agent omits leafCount
@@ -2660,7 +2664,19 @@ async def _refresh_browse_index() -> None:
                     f"{lib.server_name}: {lib.title}" if lib.server_name else lib.title
                 )
                 return {}
-        count_results = await asyncio.gather(*[_safe_album_counts(l) for l in libs])
+        async def _safe_album_types(lib):
+            try:
+                return await client.get_album_release_types(lib.key)
+            except Exception:
+                _log.warning(
+                    "album release-type crawl failed for %s — its albums stay "
+                    "untyped until the next scan", lib.key, exc_info=True,
+                )
+                return None
+        count_results, type_results = await asyncio.gather(
+            asyncio.gather(*[_safe_album_counts(l) for l in libs]),
+            asyncio.gather(*[_safe_album_types(l) for l in libs]),
+        )
         # Require BOTH an artist call AND an album call to have succeeded before
         # the atomic replace — never install a PARTIAL index. An asymmetric
         # failure (e.g. every section-wide album query times out while the artist
@@ -2681,10 +2697,12 @@ async def _refresh_browse_index() -> None:
             )
             return
         libs_data = []
-        for lib, ar, br, cr in zip(libs, artist_results, album_results, count_results):
+        for lib, ar, br, cr, tr in zip(libs, artist_results, album_results, count_results,
+                                       type_results):
             artists = ar if not isinstance(ar, BaseException) else []
             albums = br if not isinstance(br, BaseException) else []
-            libs_data.append((lib.server_name, lib.key, artists, albums, cr))
+            libs_data.append((lib.server_name, lib.key, artists, albums, cr,
+                              tr if isinstance(tr, dict) else None))
         artist_rows, album_rows = _build_browse_index_rows(libs_data)
         await database.set_browse_index(artist_rows, album_rows)
         await stamp_cache("browse_index_computed_at")

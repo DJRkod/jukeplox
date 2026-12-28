@@ -42,7 +42,8 @@ def validate_plex_id(value: str | None) -> None:
 from app.paths import TEMPLATES_DIR
 _templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
 from app import assets as _assets
-from app.album_fold import resolved_track_counts
+from app.album_fold import resolve_releases
+from app import search_rank
 _assets.register(_templates)  # `asset_v` global → build-derived cache-buster
 
 from app import state
@@ -573,7 +574,8 @@ def _group_albums(tagged: list, compiled=(), order: dict | None = None) -> list:
 
     `tagged` is (Album, server_name) pairs in render order. Albums collapse
     across servers ONLY when they are the same RELEASE — same normalized identity
-    (title|artist) AND same track_count. Distinct same-title releases (different
+    (title|artist), same release type AND same track_count, both resolved first
+    (app/album_fold.py). Distinct same-title releases (different
     masters/editions Plex filed under one title) stay separate rows; copies that
     repeat on a single server all survive (R2). Each release sub-group emits the
     highest-ranked server's copies, so a release present only on a non-priority
@@ -595,7 +597,7 @@ def _group_albums(tagged: list, compiled=(), order: dict | None = None) -> list:
     unknown copies, and guessing would hide one the user owns.
     See app/album_fold.py."""
     order = order or {}
-    effective = resolved_track_counts(
+    subtypes, effective = resolve_releases(
         [album for album, _ in tagged],
         identity=lambda a: (_norm(a.title, compiled), _norm(a.artist, compiled)),
         subtype=lambda a: a.subtype,
@@ -613,9 +615,8 @@ def _group_albums(tagged: list, compiled=(), order: dict | None = None) -> list:
         # per-bucket "emit only the top server's copies" rule below then drops the
         # single when the album outranks it on another server (ce-debug 2026-08-10,
         # Van She "Idea of Happiness"). subtype is the content signal that keeps
-        # them apart; None normalizes to 'album' (matching the frontend's
-        # `a.subtype || 'album'`) so an inconsistent tag never splits one release.
-        bucket = (effective[idx], (album.subtype or 'album').lower())
+        # them apart (resolved: app/album_fold.py).
+        bucket = (effective[idx], subtypes[idx])
         servers = releases.setdefault(bucket, {})
         servers.setdefault(srv or "", []).append(album)
     out = []
@@ -627,8 +628,12 @@ def _group_albums(tagged: list, compiled=(), order: dict | None = None) -> list:
                 # The emitted row reports the bucket's effective count, so a row
                 # folded out of an unknown-count copy states the release length
                 # rather than None (R4). replace() keeps the cached Album intact.
+                # It also carries the bucket's resolved type when the emitted copy
+                # has none (its server's type crawl failed), so a single folded
+                # from a typed sibling still files under Singles.
                 out.append(dataclasses.replace(
-                    copy, sources=sources, track_count=bucket[0]))
+                    copy, sources=sources, track_count=bucket[0],
+                    subtype=copy.subtype or (bucket[1] if bucket[1] != "album" else None)))
     return out
 
 
@@ -1424,14 +1429,14 @@ def _select_release_copies(arow: dict, copies: list, clicked_id: str) -> list:
     pool = list(copies)
     if not any(c.get("album_id") == clicked_id for c in pool):
         pool.append(arow)
-    effective = resolved_track_counts(
+    subtypes, effective = resolve_releases(
         pool,
         identity=lambda c: (c.get("title_base"), c.get("artist_base_key")),
         subtype=lambda c: c.get("subtype"),
         count=lambda c: c.get("track_count"),
     )
-    eff = {c.get("album_id"): e for c, e in zip(pool, effective)}
-    own_count = eff.get(clicked_id, arow.get("track_count"))
+    eff = {c.get("album_id"): (s, n) for c, s, n in zip(pool, subtypes, effective)}
+    own_type, own_count = eff.get(clicked_id, (None, arow.get("track_count")))
     selected = [arow]
     by_server: dict[str, list] = {}
     for c in copies:
@@ -1442,7 +1447,7 @@ def _select_release_copies(arow: dict, copies: list, clicked_id: str) -> list:
         by_server.setdefault((c.get("server_name") or "").lower().strip(), []).append(c)
     if own_count is not None:
         for group in by_server.values():
-            matches = [c for c in group if eff.get(c["album_id"]) == own_count]
+            matches = [c for c in group if eff.get(c["album_id"]) == (own_type, own_count)]
             if len(matches) == 1:
                 selected.append(matches[0])
     return selected
@@ -1870,6 +1875,28 @@ def _dedup_by_id(items):
     return out
 
 
+# Albums and Artists keep the 30-per-call size they had before the track
+# limit grew for longer queries; only the track list gets the extra rows.
+_SEARCH_SECTION_CAP = 30
+
+
+def _dedup_tracks_best_score(tracks):
+    """Collapse same-id tracks returned by several query variants, keeping the
+    copy with the higher hub relevance score in the first one's position: a
+    pattern-rule variant can be the exact match where the typed query was
+    only a prefix."""
+    best: dict = {}
+    order: list = []
+    for t in tracks:
+        cur = best.get(t.id)
+        if cur is None:
+            best[t.id] = t
+            order.append(t.id)
+        elif (t.search_score or 0) > (cur.search_score or 0):
+            best[t.id] = t
+    return [best[i] for i in order]
+
+
 async def _tag_search_visible(request: Request) -> bool:
     """Whether tag surfacing (the Tags section + inline fold) may be served to
     this viewer — same gate as /api/track-tags (R7/R8). Resolved BEFORE any tag
@@ -1928,19 +1955,27 @@ async def search(request: Request, q: str = Query(..., min_length=1)):
     # those results via capped query-variant expansion ("belle and" also
     # searches "belle &") since Plex can't know custom rules. Local surfaces
     # below (genres, credit acts) use direct normalization instead.
-    variants = query_variants(q, await database.get_pattern_rules())
-    per_call = await asyncio.gather(
-        *[client.search(lib.key, v) for lib in libs for v in variants],
-        return_exceptions=True,
+    pattern_rules = await database.get_pattern_rules()
+    variants = query_variants(q, pattern_rules)
+    # The bare-title search for a qualifier ("closer live") feeds Tracks only;
+    # Albums and Artists stay with the full-text searches.
+    base = search_rank.qualifier_base(q)
+    base_variants = query_variants(base, pattern_rules) if base else []
+    per_call, base_calls = await asyncio.gather(
+        asyncio.gather(*[client.search(lib.key, v) for lib in libs for v in variants],
+                       return_exceptions=True),
+        asyncio.gather(*[client.search(lib.key, v) for lib in libs for v in base_variants],
+                       return_exceptions=True),
     )
+    base_tracks = [t for r in base_calls if not isinstance(r, BaseException)
+                   for t in r.tracks]
     ok = [r for r in per_call if not isinstance(r, BaseException)]
     # Same-id collapse BEFORE the name dedups (review fix): the same item
     # returned by two variants is not a cross-library duplicate — without
     # this, _dedup_artists would wrongly suppress its release count, and
     # tracks (which have no server-side dedup at all) would duplicate in
     # the payload.
-    all_tracks = await _annotate_plex_held(
-        [_track_dict(t) for t in _dedup_by_id([t for r in ok for t in r.tracks])])
+    merged = _dedup_tracks_best_score([t for r in ok for t in r.tracks] + base_tracks)
     # Albums keep their library attribution (plan U2): per_call order is
     # [lib × variant], so zip against the same pairs; _by_id collapse runs
     # on the tagged stream (same id ⇒ same server, first tag wins).
@@ -1950,13 +1985,24 @@ async def search(request: Request, q: str = Query(..., min_length=1)):
     for (lib, _v), r in zip(pairs, per_call):
         if isinstance(r, BaseException):
             continue
-        for a in r.albums:
+        for a in r.albums[:_SEARCH_SECTION_CAP]:
             if a.id in seen_album_ids:
                 continue
             seen_album_ids.add(a.id)
             tagged_albums.append((a, lib.server_name))
+    # One lookup for both sections: hub album results carry no release type.
+    album_meta = await database.get_browse_album_meta(
+        [t.album_id for t in merged] + [a.id for a, _ in tagged_albums])
+    ranked = search_rank.rank_tracks(merged, q, compiled, album_meta)
+    all_tracks = await _annotate_plex_held([_track_dict(t) for t in ranked])
+    tagged_albums = [
+        (dataclasses.replace(a, subtype=(album_meta.get(a.id) or {}).get("subtype") or a.subtype),
+         srv)
+        for a, srv in tagged_albums
+    ]
     all_albums = _group_albums(tagged_albums, compiled, await _ranked_server_order())
-    all_artists = _dedup_artists(_dedup_by_id([a for r in ok for a in r.artists]), compiled)
+    all_artists = _dedup_artists(_dedup_by_id(
+        [a for r in ok for a in r.artists[:_SEARCH_SECTION_CAP]]), compiled)
     # Genres come from the local style cache (count-desc order preserved),
     # never a per-keystroke Plex call. Empty cache → empty list; the
     # browse-tab path owns populating/refreshing the cache.

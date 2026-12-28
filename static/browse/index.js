@@ -227,11 +227,25 @@
 
   // ── Subtype grouping ──────────────────────────────────────────────────────
 
-  // appears_on last (2026-06-10 per-track credits plan U4): releases the
-  // artist is credited on per-track, served by the backend with this
-  // subtype; for a credit-only act it's the whole drill-in view.
-  const SUBTYPE_ORDER = ['album', 'ep', 'single', 'live', 'compilation', 'appears_on'];
-  const SUBTYPE_LABELS = { album: 'Albums', ep: 'EPs', single: 'Singles', live: 'Live', compilation: 'Compilations', appears_on: 'Appears On' };
+  // appears_on last: releases the artist is credited on per-track, served by
+  // the backend with this subtype; for a credit-only act it's the whole view.
+  const SUBTYPE_ORDER = ['album', 'ep', 'single', 'live', 'remix', 'compilation', 'soundtrack',
+    'dj_mix', 'mixtape', 'demo', 'spoken_word', 'appears_on'];
+  const SUBTYPE_LABELS = {
+    album: 'Albums', ep: 'EPs', single: 'Singles', live: 'Live', remix: 'Remix',
+    compilation: 'Compilations', soundtrack: 'Soundtracks', dj_mix: 'DJ Mixes',
+    mixtape: 'Mixtapes', demo: 'Demos', spoken_word: 'Spoken Word', appears_on: 'Appears On',
+  };
+  // One release's type, as the note on its list row.
+  const SUBTYPE_NOTES = {
+    ep: 'EP', single: 'Single', live: 'Live', remix: 'Remix', compilation: 'Compilation',
+    soundtrack: 'Soundtrack', dj_mix: 'DJ Mix', mixtape: 'Mixtape', demo: 'Demo',
+    spoken_word: 'Spoken Word', appears_on: 'Appears On',
+  };
+
+  function subtypeLabel(st) {
+    return SUBTYPE_LABELS[st] || (st.charAt(0).toUpperCase() + st.slice(1) + 's');
+  }
 
   function groupAlbumsBySubtype(albums) {
     const groups = {};
@@ -3195,7 +3209,7 @@
       };
       if (hasMultipleSubtypes(albums)) {
         groupAlbumsBySubtype(albums).forEach(([st, group]) => {
-          el.insertAdjacentHTML('beforeend', `<div class="section-header"><h3>${_esc(SUBTYPE_LABELS[st] || (st.charAt(0).toUpperCase() + st.slice(1) + 's'))}</h3></div>`);
+          el.insertAdjacentHTML('beforeend', `<div class="section-header"><h3>${_esc(subtypeLabel(st))}</h3></div>`);
           appendGroup(group);
         });
       } else {
@@ -3324,7 +3338,7 @@
         cell = document.createElement('div');
         cell.className = 'list-item';
         cell._jpItem = album;   // delegated click reads this; no per-row listeners
-        const subtypeNote = album.subtype && album.subtype !== 'album' ? ` · <span style="text-transform:capitalize;color:var(--muted)">${_esc(album.subtype)}</span>` : '';
+        const subtypeNote = album.subtype && album.subtype !== 'album' ? ` · <span style="text-transform:capitalize;color:var(--muted)">${_esc(SUBTYPE_NOTES[album.subtype] || album.subtype)}</span>` : '';
         // The kebab is part of the row template (listener-less, identical markup
         // to _albumKebabBtn) — _wireListDelegation opens its sheet — so a large
         // list builds N rows with a single innerHTML parse and zero listeners.
@@ -5767,8 +5781,7 @@
     if ((f === 'all' || f === 'albums') && data.albums && data.albums.length) {
       any = true;
       groupAlbumsBySubtype(data.albums).forEach(([st, group]) => {
-        const label = SUBTYPE_LABELS[st] || (st.charAt(0).toUpperCase() + st.slice(1) + 's');
-        el.insertAdjacentHTML('beforeend', `<div class="section-header cat-head"><h3>${_esc(label)}</h3></div>`);
+        el.insertAdjacentHTML('beforeend', `<div class="section-header cat-head"><h3>${_esc(subtypeLabel(st))}</h3></div>`);
         if (_viewIsTiles()) el.appendChild(_releaseTileGrid(group, { returnView: 'search' }));
         else group.forEach(album => el.appendChild(_searchAlbumRow(album)));
       });
@@ -6844,4 +6857,6 @@
     return applySort(items, sort, nameField);
   };
   window.__jpAddedAgo = _addedAgo;
+  window.__jpReleaseSections = albums =>
+    groupAlbumsBySubtype(albums).map(([k, g]) => [k, subtypeLabel(k), g.length]);
 })();

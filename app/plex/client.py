@@ -82,6 +82,22 @@ def browse_base_key(s: str | None) -> str:
     return _normalize_text(s or "").strip()
 
 
+def _as_int(value) -> int | None:
+    try:
+        return int(value) if value is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _as_float(value) -> float | None:
+    """A Plex numeric field as float, or None when absent or not a number.
+    Hub-search ``score`` arrives as a string such as "0.91000"."""
+    try:
+        return float(value) if value is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
 def _parse_child_count(value) -> int | None:
     """Plex's childCount as a non-negative int, or None when absent/unusable.
 
@@ -97,6 +113,14 @@ def _parse_child_count(value) -> int | None:
 # Plex media type constants
 TYPE_ARTIST = 8
 TYPE_ALBUM = 9
+# Plex release-type tags -> the subtype keys Jukeplox stores. "Album" is the
+# default and maps to nothing. Content types are in precedence order.
+_FORMAT_KEYS = {"EP": "ep", "Single": "single"}
+_CONTENT_TYPE_KEYS = {
+    "Live": "live", "Remix": "remix", "Compilation": "compilation",
+    "Soundtrack": "soundtrack", "DJ Mix": "dj_mix", "Mixtape/Street": "mixtape",
+    "Demo": "demo", "Spoken Word": "spoken_word",
+}
 TYPE_TRACK = 10
 
 from app.sources.ttl_cache import TTLCache  # noqa: E402
@@ -108,8 +132,15 @@ _CACHE_TTL = 300  # 5 minutes
 # endpoint returned full pages; this makes list depth a deliberate choice.
 # (A 2026-06-14 experiment confirmed raising this does NOT surface non-leading
 # title-substring matches — those are absent from hub ranking, not truncated;
-# the broad literal Tier 2 covers them instead. Cap kept at the baseline 30.)
+# the broad literal Tier 2 covers them instead.)
+# A query of three or more characters asks for 60: a common title such as
+# "Intro" has more than 30 exact matches, and Plex breaks ties A to Z, so at
+# 30 the popular versions further down the alphabet never arrive for search
+# ranking to lift. Shorter queries stay at 30: they always fill the cap with
+# an alphabetical slice, and a deeper limit costs the most there.
 _SEARCH_HUB_LIMIT = 30
+_SEARCH_HUB_LIMIT_LONG = 60
+_SEARCH_LONG_QUERY_CHARS = 3
 
 # Whole-section track crawls are PAGED (#61). One request carrying an entire
 # library's track listing does not fit the shared 15s read budget against a
@@ -405,6 +436,8 @@ class PlexClient:
             # track number. `or 1` (not dict default) — Plex can send null.
             disc_number=item.get("parentIndex") or 1,
             track_number=item.get("index"),
+            popularity=_as_int(item.get("ratingCount")),
+            search_score=_as_float(item.get("score")),
         )
 
     # ── off-loop whole-library parsers (2026-07-29 fix U3) ────────────────────
@@ -540,6 +573,48 @@ class PlexClient:
             return int(data.get("MediaContainer", {}).get("totalSize"))
         except (TypeError, ValueError):
             return None
+
+    async def get_album_release_types(self, section_key: str) -> dict[str, str]:
+        """{album compound id -> release-type key} for a section.
+
+        Plex reports each album's format (Album, EP, Single) and content type
+        (Live, Remix, ...) as ``Format``/``Subformat`` tags on the album's own
+        metadata, but the bulk album listing leaves them out (and ignores
+        ``includeFormats``). The listing does accept ``format=``/``subformat=``
+        filters keyed by per-server ids, so one listing per non-Album value tags
+        every album without fetching albums one by one. Untagged albums are
+        absent from the result. When an album carries several tags, a content
+        type beats a format, and among content types the order of
+        ``_CONTENT_TYPE_KEYS`` decides.
+        """
+        bare_key = self._strip(section_key) or section_key
+        total = await self._section_total_size(bare_key, TYPE_ALBUM)
+        found: dict[str, tuple[tuple[bool, int], str]] = {}
+        for kind, table in (("format", _FORMAT_KEYS), ("subformat", _CONTENT_TYPE_KEYS)):
+            order = {title: i for i, title in enumerate(table)}
+            values = (await self._get(
+                f"/library/sections/{bare_key}/{kind}", params={"type": TYPE_ALBUM},
+            )).get("MediaContainer", {}).get("Directory", [])
+            for value in values:
+                key = table.get(value.get("title", ""))
+                if key is None:
+                    continue
+                rank = (kind == "format", order[value["title"]])
+                data = await self._get(
+                    f"/library/sections/{bare_key}/all",
+                    params={"type": TYPE_ALBUM, kind: value["key"]},
+                )
+                items = data.get("MediaContainer", {}).get("Metadata", [])
+                # Plex has ignored listing parameters before; a filtered listing
+                # as big as the whole library means this filter was one of them.
+                if total and total > 1 and len(items) >= total:
+                    raise PlexCrawlIncomplete(
+                        f"section {bare_key}: {kind}={value['key']} returned the whole library")
+                for item in items:
+                    album_id = self._make_id(item["ratingKey"])
+                    if album_id not in found or rank < found[album_id][0]:
+                        found[album_id] = (rank, key)
+        return {album_id: key for album_id, (_, key) in found.items()}
 
     async def get_album_track_counts(self, section_key: str) -> dict[str, int]:
         """{album compound id -> track count} for a whole section, derived by
@@ -856,7 +931,9 @@ class PlexClient:
         bare_key = self._strip(section_key) or section_key
         data = await self._get(
             "/hubs/search",
-            params={"query": _normalize_text(query), "limit": _SEARCH_HUB_LIMIT},
+            params={"query": _normalize_text(query), "limit": (
+                _SEARCH_HUB_LIMIT_LONG if len(query.strip()) >= _SEARCH_LONG_QUERY_CHARS
+                else _SEARCH_HUB_LIMIT)},
         )
         buckets: dict[str, list] = {"track": [], "album": [], "artist": []}
         for hub in data.get("MediaContainer", {}).get("Hub", []):
@@ -1078,6 +1155,10 @@ class MultiPlexClient:
         _, client = self._route(section_key)
         return await client.get_album_track_counts(section_key)
 
+    async def get_album_release_types(self, section_key: str) -> dict[str, str]:
+        _, client = self._route(section_key)
+        return await client.get_album_release_types(section_key)
+
     async def get_track(self, track_id: str) -> Track:
         _, client = self._route(track_id)
         return await client.get_track(track_id)
@@ -1142,6 +1223,7 @@ class _NoopClient:
     async def get_albums(self, *a, **kw): self._raise()
     async def get_tracks(self, *a, **kw): self._raise()
     async def get_album_track_counts(self, *a, **kw): self._raise()
+    async def get_album_release_types(self, *a, **kw): self._raise()
     async def search(self, *a, **kw): self._raise()
     async def search_titles(self, *a, **kw): self._raise()
     async def fetch_art(self, *a, **kw): self._raise()

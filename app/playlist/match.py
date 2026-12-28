@@ -40,6 +40,11 @@ from app import database
 from app.catalog import store
 from app.normalize import compile_rules, normalize
 from app.plex.client import browse_base_key
+from app.title_tails import (
+    FEAT_WORD,
+    strip_featured,
+    strip_tails as _strip,
+)
 
 EXACT = "exact"
 PROBABLE = "probable"
@@ -49,28 +54,10 @@ DURATION_TOLERANCE_MS = 3000
 
 CHUNK_SIZE = 200
 
-# Version vocabulary: the first word of a trailing " - phrase" or a trailing
-# bracketed group, optionally preceded or followed by a four-digit year, with
-# any further words after it ("Remastered 2019", "2011 Remaster",
-# "Live at Pier 9", "Radio Edit", "Mono Version", "Deluxe Edition").
-_VOCAB = r"(?:remaster(?:ed)?|live|radio edit|version|mix|mono|stereo|deluxe)"
-_VERSION_TAIL = re.compile(
-    r"\s+-\s+(?:\d{4}\s+)?" + _VOCAB + r"\b.*$"
-    r"|\s*[(\[]\s*(?:\d{4}\s+)?" + _VOCAB + r"\b[^()\[\]]*[)\]]\s*$"
-)
-
-# Featured-artist group: a trailing "feat. X" / "ft. X" / "featuring X", bare
-# or bracketed, in a title or an artist credit.
-_FEAT_WORD = r"(?:feat\.?|ft\.?|featuring)"
-_FEAT_TAIL = re.compile(
-    r"\s*[(\[]\s*" + _FEAT_WORD + r"\s+[^()\[\]]*[)\]]\s*$"
-    r"|\s+" + _FEAT_WORD + r"\s+.*$"
-)
-
 # Catalog-artist splits for artist agreement: a credit that carries a
 # featured act, an ampersand or a comma names several acts; any listed entry
 # artist equal to one of them agrees.
-_ARTIST_SPLIT = re.compile(r"\s*(?:,|&|\(|\)|\[|\]|\b" + _FEAT_WORD + r"\s)\s*")
+_ARTIST_SPLIT = re.compile(r"\s*(?:,|&|\(|\)|\[|\]|\b" + FEAT_WORD + r"\s)\s*")
 
 # Export-file artist field separators (several acts in one string).
 _ENTRY_ARTIST_SEP = re.compile(r"\s*[,;]\s*")
@@ -101,30 +88,6 @@ def _plain_prefix(prefix: str) -> str | None:
         return None
     plain = m.group(0).rstrip()
     return plain if len(plain) >= _MIN_PLAIN_PREFIX else None
-
-
-def strip_version(s: str) -> str:
-    """Remove every trailing version-vocabulary tail (stacked tails too)."""
-    while True:
-        out = _VERSION_TAIL.sub("", s).strip()
-        if out == s or not out:
-            return out if out else s
-        s = out
-
-
-def strip_featured(s: str) -> str:
-    """Remove a trailing featured-artist group."""
-    out = _FEAT_TAIL.sub("", s).strip()
-    return out or s
-
-
-def _strip(s: str) -> str:
-    """Both bounded strips, applied until stable."""
-    while True:
-        out = strip_featured(strip_version(s))
-        if out == s:
-            return s
-        s = out
 
 
 def _entry_artists(entry: dict) -> list[str]:
