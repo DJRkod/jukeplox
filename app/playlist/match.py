@@ -96,10 +96,12 @@ def _entry_artists(entry: dict) -> list[str]:
     separators. Always includes the unsplit credit so a single act whose name
     contains a comma still probes the index as written."""
     listed = entry.get("artists")
-    single = (entry.get("artist") or "").strip()
+    # Collapsed before the separator split, which is quadratic on a long
+    # whitespace run (the row is guest input).
+    single = _squash(entry.get("artist"))
     out: list[str] = []
     if isinstance(listed, list) and listed:
-        out = [str(a).strip() for a in listed if str(a or "").strip()]
+        out = [_squash(a) for a in listed if _squash(a)]
     elif single:
         out = [a for a in _ENTRY_ARTIST_SEP.split(single) if a]
     if single and single not in out:
@@ -134,7 +136,7 @@ class _Entry:
         # input, and every title and artist regex below is quadratic on a long
         # run. Matching already treats repeated spaces as one.
         self.title = _squash(raw.get("title"))
-        self.artists = [_squash(a) for a in _entry_artists(raw)]
+        self.artists = _entry_artists(raw)
         self.artist = _squash(raw.get("artist") or (self.artists[0] if self.artists else ""))
         self.duration_ms = _entry_duration(raw)
         self.title_base = browse_base_key(self.title)
