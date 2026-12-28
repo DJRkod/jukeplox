@@ -166,6 +166,12 @@ class MusicSource(ABC):
         (ce-debug 2026-08-10)."""
         return {}
 
+    async def get_album_release_types(self, section_key: str) -> dict[str, str] | None:
+        """``{album id -> release-type key}`` for a section, or None when the
+        source reports no release types. Only Plex does; every other source's
+        albums stay untyped, which album merging reads as "unknown"."""
+        return None
+
     async def get_sonic_nearest(
         self, track_id: str, limit: int = 10, max_distance: float = 0.35,
     ) -> list[Track]:

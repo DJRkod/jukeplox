@@ -89,6 +89,36 @@ def test_albums_same_release_subtype_none_and_album_still_merge():
     assert len(_albums([a, b])) == 1
 
 
+def _typed(source, sub, tc, title="encore"):
+    return {"match_ids": {}, "source_id": source, "local_key": f"{source}:{sub}",
+            "title_base": title, "artist_base_key": "act", "track_count": tc,
+            "subtype": sub}
+
+
+def test_ae6_plex_live_album_and_untyped_copy_merge():
+    groups = merge.group_albums([_typed("plex", "live", 14), _typed("jelly", None, 14)])
+    assert len(groups) == 1
+
+
+def test_ae6_typed_single_and_typed_album_stay_apart():
+    groups = merge.group_albums([_typed("plex", "single", None),
+                                 _typed("plex2", "album", None)])
+    assert len(groups) == 2
+
+
+def test_untyped_copy_cannot_chain_a_single_and_a_live_album():
+    groups = merge.group_albums([_typed("plex", "single", None),
+                                 _typed("plex2", "live", None),
+                                 _typed("jelly", None, None)])
+    assert len(groups) == 3
+
+
+def test_untyped_album_still_merges_with_plex_album_beside_its_single():
+    groups = merge.group_albums([_typed("plex", "album", 12), _typed("plex2", "single", 3),
+                                 _typed("jelly", None, 12)])
+    assert sorted(len(g) for g in groups) == [1, 2]
+
+
 def test_albums_sharing_release_id_still_merge():
     # The release id (edition-specific) stays authoritative: the SAME release in two
     # sources still folds to one, even while sharing the release-group id.

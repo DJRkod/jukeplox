@@ -32,7 +32,8 @@ _ALBUM_COLS = (
 )
 _TRACK_COLS = (
     "identity, title, title_base, artist, artist_base_key, album, album_identity,"
-    " album_artist, duration_ms, disc_number, track_number, genre, year, thumb"
+    " album_artist, duration_ms, disc_number, track_number, genre, year, thumb,"
+    " popularity"
 )
 _HOLD_COLS = "entity_type, identity, source_id, provider_local_key, priority, server_name"
 
@@ -84,7 +85,7 @@ async def replace_catalog(
             if tracks:
                 await db.executemany(
                     f"INSERT OR IGNORE INTO catalog_track ({_TRACK_COLS})"
-                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     [_row(_TRACK_COLS, t) for t in tracks],
                 )
             if holds:

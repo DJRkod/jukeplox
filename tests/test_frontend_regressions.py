@@ -6379,3 +6379,33 @@ def test_playlist_third_rig_review_held_link_focus_and_states():
     assert sec.count(refusal) == 2, "a stale page's refused read and upload both say why"
     vis = _pl_fn_body(browse, "function _applyTabVisibility()")
     assert "if (facet === 'playlist') _plOffAnnounced = false;" in vis, "the tab coming back re-arms the message"
+
+
+# ── album release-type sections (release-types plan U4) ──────────────────────
+
+def test_release_type_sections_order_labels_and_fallback_node_vm():
+    """Artist pages and search's Albums section group releases in one order with
+    one set of labels; a missing type is an Album and empty sections are absent."""
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node not on PATH; release-type sections covered only structurally")
+    src_path = ROOT / "static/browse/index.js"
+    kinds = ["remix", "live", None, "single", "ep", "album", "spoken_word", "dj_mix",
+             "appears_on", "soundtrack", "mixtape", "demo", "compilation"]
+    harness = (
+        "const fs=require('fs'),vm=require('vm');"
+        f"const src=fs.readFileSync({json.dumps(str(src_path))},'utf8');"
+        "const ctx={window:{}};vm.createContext(ctx);vm.runInContext(src,ctx);"
+        "const f=ctx.window.__jpReleaseSections;"
+        "if(typeof f!=='function'){console.error('no __jpReleaseSections hook');process.exit(2);}"
+        "const kinds=JSON.parse(process.argv[1]);"
+        "console.log(JSON.stringify(f(kinds.map(k=>({subtype:k})))));"
+    )
+    result = subprocess.run([node, "-e", harness, json.dumps(kinds)],
+                            capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr
+    got = json.loads(result.stdout)
+    assert [label for _, label, _ in got] == [
+        "Albums", "EPs", "Singles", "Live", "Remix", "Compilations", "Soundtracks",
+        "DJ Mixes", "Mixtapes", "Demos", "Spoken Word", "Appears On"]
+    assert dict((k, n) for k, _, n in got)["album"] == 2   # None reads as an album

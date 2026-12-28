@@ -647,6 +647,18 @@ async def test_browse_index_by_id_lookups(db):
     assert await database.get_browse_album_by_id("missing") is None
 
 
+async def test_browse_album_meta_batches_size_and_year_by_id(db):
+    await database.set_browse_index([], [
+        _album_row("A:10", "Tidewater", "tidewater", "Amber Coast", "amber coast",
+                   year=2010, track_count=12, subtype="live"),
+        _album_row("A:11", "Shoals", "shoals", "Brightwater", "brightwater"),
+    ])
+    meta = await database.get_browse_album_meta(["A:10", "A:11", "missing", "A:10"])
+    assert meta == {"A:10": {"track_count": 12, "year": 2010, "subtype": "live"},
+                    "A:11": {"track_count": None, "year": None, "subtype": None}}
+    assert await database.get_browse_album_meta([]) == {}
+
+
 async def test_browse_index_atomic_replace(db):
     await database.set_browse_index(
         [_artist_row("A:1", "Old", "old")],
@@ -792,6 +804,28 @@ async def test_browse_album_index_added_at_migration(db):
     assert "added_at" in cols
     rows = await database.get_browse_albums()
     assert len(rows) == 1 and rows[0]["added_at"] is None
+
+
+async def test_catalog_track_popularity_migration(db):
+    """A catalog_track predating popularity gains the column on migrate; old
+    rows read as no popularity until the next scan."""
+    conn = database._conn()
+    await conn.execute("DROP TABLE catalog_track")
+    await conn.execute(
+        "CREATE TABLE catalog_track (identity TEXT PRIMARY KEY, title TEXT NOT NULL,"
+        " title_base TEXT NOT NULL, artist TEXT NOT NULL, artist_base_key TEXT NOT NULL,"
+        " album TEXT, album_identity TEXT, album_artist TEXT, duration_ms INTEGER,"
+        " disc_number INTEGER, track_number INTEGER, genre TEXT, year INTEGER, thumb TEXT)"
+    )
+    await conn.execute(
+        "INSERT INTO catalog_track (identity,title,title_base,artist,artist_base_key)"
+        " VALUES ('t1','Glasshouse','glasshouse','Act','act')"
+    )
+    await conn.commit()
+    await database._migrate_columns()
+    await conn.commit()
+    async with conn.execute("SELECT popularity FROM catalog_track") as cur:
+        assert [row["popularity"] async for row in cur] == [None]
 
 
 async def test_browse_index_track_count_round_trips(db):

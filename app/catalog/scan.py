@@ -21,7 +21,9 @@ returns ``Track.duration_ms`` in ms), so the merge tolerance compares ms directl
 from __future__ import annotations
 
 import logging
+from dataclasses import replace
 
+from app.album_fold import with_release_type
 from app.catalog import merge, store
 
 _log = logging.getLogger(__name__)
@@ -91,6 +93,7 @@ def _shape_items(sources: list[dict]) -> tuple[list[dict], list[dict], list[dict
                 "album_artist": t.album_artist, "duration_ms": t.duration_ms,
                 "disc_number": t.disc_number, "track_number": t.track_number,
                 "genre": t.genre, "year": t.year, "thumb": t.thumb,
+                "popularity": getattr(t, "popularity", None),
             })
     return artist_items, album_items, track_items
 
@@ -128,7 +131,11 @@ def _rows(clustered: dict, artist_idents: list[str], album_idents: list[str],
         album_rows.append({
             "identity": ident, "title": rep["title"], "title_base": rep["title_base"],
             "artist": rep["artist"], "artist_base_key": rep["artist_base_key"],
-            "year": rep["year"], "thumb": rep["thumb"], "subtype": rep["subtype"],
+            "year": rep["year"], "thumb": rep["thumb"],
+            # Any member's reported release type, whatever the source priority:
+            # only Plex reports one, and the representative may be another source.
+            "subtype": next((it["subtype"] for it in cluster if it.get("subtype")),
+                            rep["subtype"]),
             "added_at": rep["added_at"],
             # Any member's REPORTED count, not just the representative's. A
             # cluster can now hold a counted copy alongside an uncounted one
@@ -154,6 +161,10 @@ def _rows(clustered: dict, artist_idents: list[str], album_idents: list[str],
             "album_artist": rep["album_artist"], "duration_ms": rep["duration_ms"],
             "disc_number": rep["disc_number"], "track_number": rep["track_number"],
             "genre": rep["genre"], "year": rep["year"], "thumb": rep["thumb"],
+            # Only Plex copies carry a popularity, and the representative is
+            # chosen by source priority, so take the highest any copy reports.
+            "popularity": max((it["popularity"] for it in cluster
+                               if it.get("popularity") is not None), default=None),
         })
         holds += _holds(cluster, "track", ident, "hold_key")
 
@@ -265,6 +276,13 @@ async def scan_and_replace(registry, enabled_section_keys: set | None = None) ->
                              "%s albums in %s" % (src.source_id, lib.key))
             tr = await _safe(src.get_tracks(lib.key),
                              "%s tracks in %s" % (src.source_id, lib.key))
+            if al:
+                types = await _safe(src.get_album_release_types(lib.key),
+                                    "%s release types in %s" % (src.source_id, lib.key))
+                if types is not None:
+                    # replace() keeps the source's cached Album objects untouched.
+                    al = [replace(alb, subtype=with_release_type(alb.id, alb.subtype, types))
+                          for alb in al]
             if a is not None:
                 artists.extend(a)
                 any_section_ok = True

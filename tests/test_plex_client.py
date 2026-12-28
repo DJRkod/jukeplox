@@ -492,6 +492,93 @@ async def test_get_album_track_counts_counts_tracks_by_parent(respx_mock):
     assert counts == {"10": 2, "20": 1}
 
 
+# ── album release types (format / subformat filters) ──────────────────────────
+
+def _release_type_server(respx_mock, formats, subformats, members, total=100, fail=None):
+    """Fake Plex: `formats`/`subformats` are [(key, title)]; `members` maps
+    (kind, key) to the album ratingKeys its filtered listing returns; `total`
+    is the section's album count; `fail` names a (kind, key) listing that 500s."""
+    import httpx
+
+    def handler(request):
+        path = request.url.path
+        params = dict(request.url.params)
+        if path.endswith("/format"):
+            return httpx.Response(200, json={"MediaContainer": {"Directory": [
+                {"key": k, "title": t} for k, t in formats]}})
+        if path.endswith("/subformat"):
+            return httpx.Response(200, json={"MediaContainer": {"Directory": [
+                {"key": k, "title": t} for k, t in subformats]}})
+        if params.get("X-Plex-Container-Size") == "0":
+            return httpx.Response(200, json={"MediaContainer": {"totalSize": total}})
+        for kind in ("format", "subformat"):
+            if kind in params:
+                if fail == (kind, params[kind]):
+                    return httpx.Response(500)
+                keys = members.get((kind, params[kind]), [])
+                return httpx.Response(200, json={"MediaContainer": {"Metadata": [
+                    {"ratingKey": rk, "title": f"Album {rk}"} for rk in keys]}})
+        return httpx.Response(404)
+
+    respx_mock.get(url__regex=r"http://plex\.local:32400/library/sections/1/.*").mock(
+        side_effect=handler)
+
+
+async def test_release_types_map_each_tagged_album_to_its_key(respx_mock):
+    _release_type_server(
+        respx_mock,
+        formats=[("10", "Album"), ("11", "EP"), ("12", "Single")],
+        subformats=[("20", "Live"), ("21", "Remix"), ("22", "DJ Mix"),
+                    ("23", "Mixtape/Street"), ("24", "Spoken Word")],
+        members={("format", "11"): ["101"], ("format", "12"): ["102"],
+                 ("subformat", "20"): ["103"], ("subformat", "21"): ["104"],
+                 ("subformat", "22"): ["105"], ("subformat", "23"): ["106"],
+                 ("subformat", "24"): ["107"]},
+    )
+    types = await make_client().get_album_release_types("1")
+    assert types == {"101": "ep", "102": "single", "103": "live", "104": "remix",
+                     "105": "dj_mix", "106": "mixtape", "107": "spoken_word"}
+
+
+async def test_release_types_content_type_beats_format_and_order_decides(respx_mock):
+    """A live EP is Live; a live compilation is Live; a remix soundtrack is Remix."""
+    _release_type_server(
+        respx_mock,
+        formats=[("11", "EP")],
+        subformats=[("20", "Live"), ("21", "Remix"), ("25", "Compilation"),
+                    ("26", "Soundtrack")],
+        members={("format", "11"): ["201"], ("subformat", "20"): ["201", "202"],
+                 ("subformat", "25"): ["202"], ("subformat", "21"): ["203"],
+                 ("subformat", "26"): ["203"]},
+    )
+    types = await make_client().get_album_release_types("1")
+    assert types == {"201": "live", "202": "live", "203": "remix"}
+
+
+async def test_release_types_raise_when_the_server_ignores_the_filter(respx_mock):
+    """A listing that returns the whole library means the filter was ignored;
+    tagging every album with that type would be wrong, so the crawl fails."""
+    import pytest
+    from app.plex.client import PlexCrawlIncomplete
+    _release_type_server(respx_mock, formats=[("11", "EP")], subformats=[],
+                         members={("format", "11"): ["1", "2", "3"]}, total=3)
+    with pytest.raises(PlexCrawlIncomplete):
+        await make_client().get_album_release_types("1")
+
+
+async def test_release_types_raise_rather_than_return_a_partial_map(respx_mock):
+    import pytest
+    _release_type_server(respx_mock, formats=[("11", "EP")], subformats=[("20", "Live")],
+                         members={("format", "11"): ["101"]}, fail=("subformat", "20"))
+    with pytest.raises(Exception):
+        await make_client().get_album_release_types("1")
+
+
+async def test_release_types_empty_when_the_server_lists_no_values(respx_mock):
+    _release_type_server(respx_mock, formats=[], subformats=[], members={})
+    assert await make_client().get_album_release_types("1") == {}
+
+
 # ── paged whole-section track crawl (#61, plan U1) ────────────────────────────
 #
 # The crawl that derives album track counts timed out against a remote server on
@@ -1237,8 +1324,32 @@ async def test_search_hub_request_carries_limit_and_query(respx_mock):
     )
     await make_client().search("1", "Motorhead")
     params = dict(route.calls[0].request.url.params)
-    assert params["limit"] == "30"
+    assert params["limit"] == "60"  # three or more characters: the deeper limit
     assert params["query"] == "motorhead"  # _normalize_text lowers/folds typographics
+
+
+async def test_search_short_query_keeps_the_30_limit(respx_mock):
+    """One- and two-character queries fill any cap with an alphabetical slice,
+    and a deeper limit costs the most there, so they stay at 30."""
+    import httpx
+    route = respx_mock.get("http://plex.local:32400/hubs/search").mock(
+        return_value=httpx.Response(200, json=_hub_response())
+    )
+    await make_client().search("1", "lo")
+    assert dict(route.calls[0].request.url.params)["limit"] == "30"
+
+
+async def test_search_limit_counts_characters_without_padding(respx_mock):
+    """Exactly three characters gets the deeper limit; surrounding spaces do
+    not count toward the three."""
+    import httpx
+    route = respx_mock.get("http://plex.local:32400/hubs/search").mock(
+        return_value=httpx.Response(200, json=_hub_response())
+    )
+    await make_client().search("1", "low")
+    await make_client().search("1", "  lo  ")
+    limits = [dict(c.request.url.params)["limit"] for c in route.calls]
+    assert limits == ["60", "30"]
 
 
 async def test_search_track_fields_complete_for_queueing(respx_mock):
@@ -1255,6 +1366,50 @@ async def test_search_track_fields_complete_for_queueing(respx_mock):
     assert t.duration_ms == 259000
     assert t.album_id == "93574"
     assert t.thumb == "/thumb/30"
+
+
+async def test_search_track_carries_popularity_and_match_score(respx_mock):
+    """Search ranking reads Plex's Last.fm-derived ratingCount and the hub
+    relevance score; score arrives as a numeric string on real servers."""
+    import httpx
+    item = _in_section({**_track_item(), "ratingCount": 1670359, "score": "0.91000"})
+    respx_mock.get("http://plex.local:32400/hubs/search").mock(
+        return_value=httpx.Response(200, json=_hub_response(_hub("track", item)))
+    )
+    t = (await make_client().search("1", "come together")).tracks[0]
+    assert t.popularity == 1670359
+    assert t.search_score == 0.91
+
+
+async def test_search_track_numeric_score_parses_like_string(respx_mock):
+    import httpx
+    item = _in_section({**_track_item(), "score": 0.71})
+    respx_mock.get("http://plex.local:32400/hubs/search").mock(
+        return_value=httpx.Response(200, json=_hub_response(_hub("track", item)))
+    )
+    t = (await make_client().search("1", "come")).tracks[0]
+    assert t.search_score == 0.71
+
+
+async def test_search_track_missing_or_bad_ranking_fields_are_none(respx_mock):
+    import httpx
+    item = _in_section({**_track_item(), "score": "n/a"})
+    respx_mock.get("http://plex.local:32400/hubs/search").mock(
+        return_value=httpx.Response(200, json=_hub_response(_hub("track", item)))
+    )
+    t = (await make_client().search("1", "come")).tracks[0]
+    assert t.popularity is None
+    assert t.search_score is None
+
+
+async def test_section_track_listing_carries_popularity(respx_mock):
+    import httpx
+    respx_mock.get("http://plex.local:32400/library/sections/1/all").mock(
+        return_value=httpx.Response(
+            200, json=_metadata_response({**_track_item(), "ratingCount": 4242}))
+    )
+    tracks = await make_client().get_tracks("1")
+    assert tracks[0].popularity == 4242
 
 
 # ── Tier 2: literal per-section title search (search_titles) ──────────────────

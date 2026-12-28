@@ -2295,6 +2295,24 @@ def test_build_browse_index_rows_derives_track_count_from_counts():
     assert by_id["S:leaf"]["track_count"] == 7     # real leafCount preserved
 
 
+def test_build_browse_index_rows_applies_release_types():
+    """A library whose type crawl succeeded stores each album's release type,
+    and an album in no filtered listing as an explicit plain album; a library
+    with no type report keeps the album's own (unknown) subtype."""
+    from app.state import _build_browse_index_rows
+    libs_data = [
+        ("S", "S:1", [],
+         [_mk_album("S:live", "Encore", "Act"), _mk_album("S:plain", "Debut", "Act")],
+         {}, {"S:live": "live"}),
+        ("T", "T:1", [], [_mk_album("T:x", "Other", "Act")], {}, None),
+    ]
+    _, albs = _build_browse_index_rows(libs_data)
+    by_id = {a["album_id"]: a for a in albs}
+    assert by_id["S:live"]["subtype"] == "live"
+    assert by_id["S:plain"]["subtype"] == "album"
+    assert by_id["T:x"]["subtype"] is None
+
+
 def test_build_browse_index_rows_artist_album_keys_align():
     """Drill-in correctness: an album's artist_base_key equals the artist row's
     base_key for the same act, so get_browse_albums_for_artist resolves it
@@ -2309,7 +2327,8 @@ def test_build_browse_index_rows_artist_album_keys_align():
     assert arts[0]["base_key"] == albs[0]["artist_base_key"]
 
 
-async def _run_refresh(libs, artists_by_key, albums_by_key, counts_by_key=None):
+async def _run_refresh(libs, artists_by_key, albums_by_key, counts_by_key=None,
+                       types_by_key=None):
     """Drive _refresh_browse_index against a fake client; return (set_idx, stamp)."""
     import app.state as st
     counts_by_key = counts_by_key or {}
@@ -2337,6 +2356,16 @@ async def _run_refresh(libs, artists_by_key, albums_by_key, counts_by_key=None):
     client.get_artists = AsyncMock(side_effect=_ga)
     client.get_albums = AsyncMock(side_effect=_gal)
     client.get_album_track_counts = AsyncMock(side_effect=_gc)
+    # Default: the source reports no types (an awaitable None), so older tests
+    # don't silently run the "type crawl failed" path.
+    client.get_album_release_types = AsyncMock(return_value=None)
+    if types_by_key is not None:
+        async def _gt(key):
+            v = types_by_key.get(key)
+            if isinstance(v, Exception):
+                raise v
+            return v
+        client.get_album_release_types = AsyncMock(side_effect=_gt)
     set_idx = AsyncMock()
     stamp = AsyncMock()
     enabled = [{"section_key": l.key} for l in libs]
@@ -2398,6 +2427,34 @@ async def test_refresh_browse_index_counts_failure_degrades_gracefully():
     set_idx.assert_awaited_once()   # index still installed
     _, album_rows = set_idx.await_args.args
     assert album_rows[0]["track_count"] is None
+
+
+async def test_refresh_browse_index_stores_release_types():
+    libs = [_mk_lib("A:1", "ServerA")]
+    set_idx, _ = await _run_refresh(
+        libs,
+        {"A:1": [_mk_artist("A:1", "Act")]},
+        {"A:1": [_mk_album("A:live", "Encore", "Act"), _mk_album("A:plain", "Debut", "Act")]},
+        types_by_key={"A:1": {"A:live": "live"}},
+    )
+    _, album_rows = set_idx.await_args.args
+    by_id = {r["album_id"]: r for r in album_rows}
+    assert by_id["A:live"]["subtype"] == "live"
+    assert by_id["A:plain"]["subtype"] == "album"
+
+
+async def test_refresh_browse_index_type_crawl_failure_leaves_albums_untyped(caplog):
+    libs = [_mk_lib("A:1", "ServerA")]
+    set_idx, _ = await _run_refresh(
+        libs,
+        {"A:1": [_mk_artist("A:1", "Act")]},
+        {"A:1": [_mk_album("A:x", "Encore", "Act")]},
+        types_by_key={"A:1": RuntimeError("format listing timeout")},
+    )
+    set_idx.assert_awaited_once()   # index still installed
+    _, album_rows = set_idx.await_args.args
+    assert album_rows[0]["subtype"] is None
+    assert "release-type crawl failed" in caplog.text
 
 
 # ── degraded grouping is visible (#61, plan U3) ──────────────────────────────

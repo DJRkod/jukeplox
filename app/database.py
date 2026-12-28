@@ -366,7 +366,8 @@ CREATE TABLE IF NOT EXISTS catalog_track (
     track_number    INTEGER,
     genre           TEXT,
     year            INTEGER,
-    thumb           TEXT
+    thumb           TEXT,
+    popularity      INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_catalog_track_album ON catalog_track (album_identity);
 CREATE INDEX IF NOT EXISTS idx_catalog_track_identity ON catalog_track (title_base, artist_base_key);
@@ -491,6 +492,13 @@ async def _migrate_columns() -> None:
         # shipped) → can't confirm "same release" for cross-server folding, so
         # treated conservatively (no fold). The next crawl populates it.
         await _db.execute("ALTER TABLE browse_album_index ADD COLUMN track_count INTEGER")
+
+    async with _db.execute("PRAGMA table_info(catalog_track)") as cur:
+        catalog_track_cols = {row["name"] async for row in cur}
+    if "popularity" not in catalog_track_cols:
+        # Search ranking: Plex's Last.fm-derived play count per track. NULL
+        # until the next scan, which runs at every startup, fills it.
+        await _db.execute("ALTER TABLE catalog_track ADD COLUMN popularity INTEGER")
 
     async with _db.execute("PRAGMA table_info(subsonic_sources)") as cur:
         sub_cols = {row["name"] async for row in cur}
@@ -2231,6 +2239,27 @@ async def get_browse_album_by_id(album_id: str) -> dict | None:
     ) as cur:
         row = await cur.fetchone()
         return dict(row) if row else None
+
+
+async def get_browse_album_meta(album_ids: list[str]) -> dict[str, dict]:
+    """Track count, year and release type for each known album id, in one query
+    per 500 ids (SQLite's bound-parameter cap). Search ranking uses these to put
+    the fuller, earlier, original album copy of a song first, and search's Albums
+    section reads the release type from here. Unknown ids are absent."""
+    ids = list(dict.fromkeys(i for i in album_ids if i))
+    out: dict[str, dict] = {}
+    for start in range(0, len(ids), 500):
+        chunk = ids[start:start + 500]
+        placeholders = ",".join("?" * len(chunk))
+        async with _conn().execute(
+            "SELECT album_id, track_count, year, subtype FROM browse_album_index"
+            f" WHERE album_id IN ({placeholders})",
+            chunk,
+        ) as cur:
+            async for row in cur:
+                out[row["album_id"]] = {"track_count": row["track_count"],
+                                        "year": row["year"], "subtype": row["subtype"]}
+    return out
 
 
 async def get_browse_albums_by_identity(

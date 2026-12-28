@@ -46,7 +46,7 @@ class _FakeSource:
     """Minimal MusicSource stand-in for scan crawl tests."""
 
     def __init__(self, source_id, libs, artists=None, albums=None, tracks=None,
-                 fail=False, source_type="plex"):
+                 fail=False, source_type="plex", release_types=None):
         self.source_id = source_id
         self.source_type = source_type
         self._libs = libs
@@ -54,6 +54,7 @@ class _FakeSource:
         self._albums = albums or []
         self._tracks = tracks or []
         self._fail = fail
+        self._release_types = release_types
 
     async def get_libraries(self):
         if self._fail:
@@ -68,6 +69,11 @@ class _FakeSource:
 
     async def get_tracks(self, key):
         return self._tracks
+
+    async def get_album_release_types(self, key):
+        if isinstance(self._release_types, Exception):
+            raise self._release_types
+        return self._release_types
 
 
 class _FakeRegistry:
@@ -162,6 +168,35 @@ def test_build_catalog_merges_track_across_sources_within_tolerance():
     assert {h["provider_local_key"] for h in holds} == {"m1:partA", "jelly:partB"}
 
 
+def test_build_catalog_merged_track_keeps_the_known_popularity():
+    """Only the Plex copy carries a popularity; the merged row keeps it even
+    when the representative copy (by source priority) has none."""
+    jelly = _track("jelly:t", "jelly:al", stream_key="jelly:p")
+    plex = _track("m1:t", "m1:al", stream_key="m1:p")
+    plex.popularity = 10
+    built = scan.build_catalog([
+        {"source_id": "jelly", "priority": 0, "server_name": "Jelly",
+         "artists": [], "albums": [_album("jelly:al")], "tracks": [jelly]},
+        {"source_id": "m1", "priority": 1, "server_name": "Plex",
+         "artists": [], "albums": [_album("m1:al")], "tracks": [plex]},
+    ])
+    assert [t["popularity"] for t in built["tracks"]] == [10]
+
+
+async def test_catalog_popularity_round_trips_and_reaches_the_track(db):
+    from app.catalog import views
+    built = scan.build_catalog([
+        {"source_id": "m1", "priority": 0, "server_name": "Plex", "artists": [],
+         "albums": [_album("m1:al")],
+         "tracks": [Track(id="m1:t", title="Glasshouse", artist="Act", album="Rec",
+                          duration_ms=1000, album_id="m1:al", popularity=4242)]},
+    ])
+    await store.replace_catalog(built["artists"], built["albums"], built["tracks"], built["holds"])
+    rows = await store.get_all_tracks()
+    assert rows[0]["popularity"] == 4242
+    assert (await views._track(rows[0])).popularity == 4242
+
+
 def test_build_catalog_ms_match_ids_drive_id_merge():
     a1 = _album("m1:al", title="X", artist="A", tc=99)   # mismatched count...
     a2 = _album("jelly:al", title="Y", artist="B", tc=1)  # ...and name, but same id
@@ -233,6 +268,51 @@ async def test_scan_and_replace_writes_catalog(db):
     assert len(tracks) == 1
     holds = await store.get_holds("track", tracks[0]["identity"])
     assert holds[0]["source_id"] == "m1"
+
+
+async def test_scan_stores_release_types_and_plain_albums(db):
+    src = _FakeSource(
+        "m1", libs=[Library(key="m1:1", title="Music", type="artist", server_name="Plex")],
+        artists=[_artist("m1:ar")],
+        albums=[_album("m1:live", title="Encore"), _album("m1:plain", title="Debut")],
+        tracks=[_track("m1:t1", "m1:live", album="Encore"),
+                _track("m1:t2", "m1:plain", title="Other", album="Debut")],
+        release_types={"m1:live": "live"},
+    )
+    assert await scan.scan_and_replace(_FakeRegistry([src])) is True
+    by_title = {a["title"]: a for a in await store.get_albums()}
+    assert by_title["Encore"]["subtype"] == "live"
+    assert by_title["Debut"]["subtype"] == "album"
+
+
+async def test_scan_merged_album_keeps_the_plex_type_behind_an_untyped_representative(db):
+    """The untyped source comes first in priority, so it represents the merged
+    album; the stored type is still Plex's."""
+    lib = lambda k: [Library(key=k, title="Music", type="artist", server_name=k)]
+    jelly = _FakeSource("jelly", libs=lib("jelly:1"), source_type="jellyfin",
+                        albums=[_album("jelly:al", title="Encore")],
+                        tracks=[_track("jelly:t1", "jelly:al", album="Encore"),
+                                _track("jelly:t2", "jelly:al", title="Other", album="Encore", num=2)])
+    plex = _FakeSource("m1", libs=lib("m1:1"),
+                       albums=[_album("m1:al", title="Encore")],
+                       tracks=[_track("m1:t1", "m1:al", album="Encore"),
+                               _track("m1:t2", "m1:al", title="Other", album="Encore", num=2)],
+                       release_types={"m1:al": "live"})
+    assert await scan.scan_and_replace(_FakeRegistry([jelly, plex])) is True
+    albums = await store.get_albums()
+    assert [a["subtype"] for a in albums] == ["live"]
+
+
+async def test_scan_release_type_failure_leaves_albums_untyped(db, caplog):
+    src = _FakeSource(
+        "m1", libs=[Library(key="m1:1", title="Music", type="artist", server_name="Plex")],
+        artists=[_artist("m1:ar")], albums=[_album("m1:al")],
+        tracks=[_track("m1:t1", "m1:al")],
+        release_types=RuntimeError("format listing timeout"),
+    )
+    assert await scan.scan_and_replace(_FakeRegistry([src])) is True
+    assert (await store.get_albums())[0]["subtype"] is None
+    assert "release types" in caplog.text
 
 
 async def test_scan_and_replace_no_sources_returns_false(db):
@@ -433,6 +513,9 @@ async def test_a_track_only_crawl_failure_is_logged_and_names_the_crawl(db, capl
 
         async def get_tracks(self, key):
             raise RuntimeError("track page parse blew up")
+
+        async def get_album_release_types(self, key):
+            return None
 
     with caplog.at_level(logging.WARNING, logger="app.catalog.scan"):
         ok = await scan.scan_and_replace(_FakeRegistry([_TracksFailSource()]))

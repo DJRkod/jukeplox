@@ -134,6 +134,7 @@ def mock_deps():
         patch("app.database.get_browse_albums_for_artist", AsyncMock(return_value=[])),
         patch("app.database.get_browse_album_by_id", AsyncMock(return_value=None)),
         patch("app.database.get_browse_albums_by_identity", AsyncMock(return_value=[])),
+        patch("app.database.get_browse_album_meta", AsyncMock(return_value={})),
         patch("app.database.get_enabled_libraries", AsyncMock(return_value=[{"section_key": "1"}])),
         patch("app.database.get_genre_cache", AsyncMock(return_value=[])),
         patch("app.database.set_genre_cache", AsyncMock()),
@@ -1208,6 +1209,60 @@ def test_group_albums_same_title_single_and_album_unknown_count_not_folded(mock_
     all_source_ids = {s["album_id"] for d in ioh for s in d["sources"]}
     assert "B:single" in all_source_ids, "the single was silently dropped"
     assert len(ioh) == 2  # the folded album row + the single's own row
+
+
+def test_group_albums_typed_and_untyped_copies_fold_across_servers(mock_deps):
+    """A server whose release-type crawl failed reports no type; its copy still
+    folds into the other server's Live album instead of showing twice."""
+    rows = [_album_idx_row("A:1", "Encore", "Act", server="ServerA",
+                           subtype="live", track_count=14),
+            _album_idx_row("B:1", "Encore", "Act", server="ServerB",
+                           subtype=None, track_count=14)]
+    with patch("app.database.get_browse_albums", AsyncMock(return_value=rows)):
+        from app.main import app
+        c = TestClient(app, raise_server_exceptions=True)
+        resp = c.get("/api/browse/albums")
+    enc = [d for d in resp.json() if d["title"] == "Encore"]
+    assert len(enc) == 1
+    assert {s["server_name"] for s in enc[0]["sources"]} == {"ServerA", "ServerB"}
+
+
+def test_group_albums_folded_row_carries_the_type_it_resolved_to(mock_deps):
+    """The top-ranked server's copy is untyped (its type crawl failed); the row
+    it emits still files under Singles, from the typed copy it folded with."""
+    from app.api.guest import _group_albums
+    from app.models import Album
+    tagged = [(Album(id="A:1", title="Harbor", artist="Act", track_count=3), "ServerA"),
+              (Album(id="B:1", title="Harbor", artist="Act", track_count=3, subtype="single"),
+               "ServerB")]
+    rows = _group_albums(tagged, (), {"servera": 0, "serverb": 1})
+    assert len(rows) == 1
+    assert rows[0].subtype == "single"
+
+
+def test_group_albums_untyped_only_fold_keeps_no_type(mock_deps):
+    from app.api.guest import _group_albums
+    from app.models import Album
+    tagged = [(Album(id="A:1", title="Harbor", artist="Act", track_count=9), "ServerA"),
+              (Album(id="B:1", title="Harbor", artist="Act", track_count=9), "ServerB")]
+    rows = _group_albums(tagged, ())
+    assert [r.subtype for r in rows] == [None]
+
+
+def test_select_release_copies_matches_type_and_count():
+    """Drill-in unions only the copies the browse fold put in the same row: an
+    untyped same-count copy joins a Live album, a same-count Compilation of the
+    same title on another server does not."""
+    from app.api.guest import _select_release_copies
+    clicked = _album_idx_row("A:1", "Encore", "Act", server="ServerA",
+                             subtype="live", track_count=10)
+    untyped = _album_idx_row("B:1", "Encore", "Act", server="ServerB", track_count=10)
+    other = _album_idx_row("C:1", "Encore", "Act", server="ServerC",
+                           subtype="compilation", track_count=10)
+    def pick(copies):
+        return [c["album_id"] for c in _select_release_copies(clicked, copies, "A:1")]
+    assert pick([clicked, untyped]) == ["A:1", "B:1"]
+    assert pick([clicked, other]) == ["A:1"]
 
 
 # ── unknown track counts fold against their identity (#61) ───────────────────
@@ -2548,6 +2603,21 @@ def test_search_returns_grouped_results(client, mock_deps):
     assert "artists" in data
 
 
+def test_search_track_rows_carry_no_ranking_fields(client, mock_deps):
+    """Popularity and the hub match score only order results; they never
+    reach the guest payload, so a row has exactly the keys it had before."""
+    _, plex = mock_deps
+    plain = make_track("t-plain")
+    ranked = make_track("t-ranked")
+    ranked.popularity, ranked.search_score = 1234, 0.91
+    plex.search.return_value = SearchResults(tracks=[plain], albums=[], artists=[])
+    plain_row = client.get("/api/search?q=song").json()["tracks"][0]
+    plex.search.return_value = SearchResults(tracks=[ranked], albums=[], artists=[])
+    ranked_row = client.get("/api/search?q=song").json()["tracks"][0]
+    assert set(ranked_row) == set(plain_row)
+    assert "popularity" not in ranked_row and "search_score" not in ranked_row
+
+
 def test_search_missing_q_returns_422(client, mock_deps):
     resp = client.get("/api/search")
     assert resp.status_code == 422
@@ -3652,6 +3722,162 @@ def test_search_variant_tracks_deduped_by_id(mock_deps):
         resp = c.get("/api/search?q=rock+and+roll")
     ids = [t["track_id"] for t in resp.json()["tracks"]]
     assert ids == ["t-dup"]
+
+
+def _ranked_track(tid, title, artist, album, pop=None, score=0.91, album_id=None):
+    t = Track(id=tid, title=title, artist=artist, album=album, duration_ms=180000,
+              stream_key=f"/parts/{tid}/f.flac", server_name="My Plex",
+              album_id=album_id or f"al-{tid}")
+    t.popularity, t.search_score = pop, score
+    return t
+
+
+def test_search_ranks_tracks_across_libraries_as_one_list(mock_deps):
+    """Two libraries return interleaved exact matches; the guest sees one
+    list ordered by popularity, not library one's block then library two's."""
+    _, plex = mock_deps
+    by_lib = {
+        "1": [_ranked_track("l1-low", "Glasshouse", "Amber Coast", "A", pop=10),
+              _ranked_track("l1-mid", "Glasshouse", "Brightwater", "B", pop=500)],
+        "2": [_ranked_track("l2-top", "Glasshouse", "Copper Lane", "C", pop=9000),
+              _ranked_track("l2-none", "Glasshouse", "Delta Rows", "D", pop=None)],
+    }
+
+    async def fake_search(lib_key, query):
+        return SearchResults(tracks=by_lib[lib_key], albums=[], artists=[])
+
+    plex.search = AsyncMock(side_effect=fake_search)
+    two_libs = [make_library("1"), make_library("2")]
+    with patch("app.api.guest.enabled_libraries", AsyncMock(return_value=two_libs)):
+        from app.main import app
+        c = TestClient(app, raise_server_exceptions=True)
+        resp = c.get("/api/search?q=glasshouse")
+    ids = [t["track_id"] for t in resp.json()["tracks"]]
+    assert ids == ["l2-top", "l1-mid", "l1-low", "l2-none"]
+
+
+def test_search_albums_carry_release_types_from_the_local_cache(mock_deps):
+    """Hub album results carry no type; search fills it from the album index in
+    the same single lookup ranking makes, so the Albums section can group."""
+    from app.models import Album
+    _, plex = mock_deps
+    plex.search.return_value = SearchResults(tracks=[], artists=[], albums=[
+        Album(id="al-live", title="Harbor Lights Live", artist="Marigold"),
+        Album(id="al-lp", title="Harbor Lights", artist="Marigold"),
+        Album(id="al-new", title="Harbor Lights Redux", artist="Marigold"),
+    ])
+    meta = AsyncMock(return_value={"al-live": {"track_count": 14, "year": 2004, "subtype": "live"},
+                                   "al-lp": {"track_count": 10, "year": 2001, "subtype": "album"}})
+    with patch("app.database.get_browse_album_meta", meta):
+        from app.main import app
+        c = TestClient(app, raise_server_exceptions=True)
+        resp = c.get("/api/search?q=harbor+lights")
+    types = {a["id"]: a.get("subtype") for a in resp.json()["albums"]}
+    assert types == {"al-live": "live", "al-lp": "album", "al-new": None}
+    assert meta.await_count == 1
+
+
+def test_search_same_track_from_two_variants_keeps_its_best_score(mock_deps):
+    """A track one query variant scores starts-with and another scores exact
+    ranks in the exact tier, once."""
+    _, plex = mock_deps
+    weak = _ranked_track("t-1", "Rock and Roll Night", "Flint", "F", pop=1, score=0.71)
+    strong = _ranked_track("t-1", "Rock and Roll Night", "Flint", "F", pop=1, score=0.91)
+    popular_partial = _ranked_track("t-2", "Rock and Roll Nights Forever", "Granite", "G",
+                                    pop=10**6, score=0.71)
+
+    async def fake_search(lib_key, query):
+        if "&" in query:
+            return SearchResults(tracks=[strong], albums=[], artists=[])
+        return SearchResults(tracks=[popular_partial, weak], albums=[], artists=[])
+
+    plex.search = AsyncMock(side_effect=fake_search)
+    with patch("app.database.get_pattern_rules", AsyncMock(return_value=_AMP_RULE)):
+        from app.main import app
+        c = TestClient(app, raise_server_exceptions=True)
+        resp = c.get("/api/search?q=rock+and+roll+nite")
+    ids = [t["track_id"] for t in resp.json()["tracks"]]
+    assert ids == ["t-1", "t-2"]
+
+
+def test_search_fuller_album_copy_leads_and_meta_is_one_query(mock_deps):
+    _, plex = mock_deps
+    single = _ranked_track("single", "Lantern", "Marigold", "Lantern EP", pop=50,
+                           album_id="al-ep")
+    album = _ranked_track("album", "Lantern", "Marigold", "Night Garden", pop=50,
+                          album_id="al-lp")
+    plex.search.return_value = SearchResults(tracks=[single, album], albums=[], artists=[])
+    meta = AsyncMock(return_value={"al-ep": {"track_count": 3, "year": 2001},
+                                   "al-lp": {"track_count": 12, "year": 2001}})
+    with patch("app.database.get_browse_album_meta", meta):
+        from app.main import app
+        c = TestClient(app, raise_server_exceptions=True)
+        resp = c.get("/api/search?q=lantern")
+    assert [t["track_id"] for t in resp.json()["tracks"]] == ["album", "single"]
+    assert meta.await_count == 1
+
+
+def test_search_caps_albums_and_artists_at_thirty_per_call(mock_deps):
+    _, plex = mock_deps
+    albums = [Album(id=f"a{i}", title=f"Glass {i}", artist=f"Act {i}", year=2000)
+              for i in range(45)]
+    artists = [Artist(id=f"r{i}", title=f"Glass Act {i}") for i in range(45)]
+    plex.search.return_value = SearchResults(tracks=[], albums=albums, artists=artists)
+    from app.main import app
+    c = TestClient(app, raise_server_exceptions=True)
+    data = c.get("/api/search?q=glass").json()
+    assert len(data["albums"]) == 30
+    assert len(data["artists"]) == 30
+
+
+def test_search_qualifier_also_looks_up_the_bare_title_for_tracks_only(mock_deps):
+    """"glasshouse live" also searches "glasshouse": the studio original comes
+    back as a track, but albums and artists found only that way stay out."""
+    _, plex = mock_deps
+    live = _ranked_track("live", "Glasshouse (Live)", "Amber Coast", "Encore", pop=5)
+    studio = _ranked_track("studio", "Glasshouse", "Brightwater", "Shoals", pop=9000)
+    bare_album = Album(id="al-bare", title="Glasshouse", artist="Brightwater", year=2001)
+    bare_artist = Artist(id="ar-bare", title="Glasshouse Kids")
+
+    async def fake_search(lib_key, query):
+        if query == "glasshouse":
+            return SearchResults(tracks=[studio], albums=[bare_album], artists=[bare_artist])
+        return SearchResults(tracks=[live], albums=[], artists=[])
+
+    plex.search = AsyncMock(side_effect=fake_search)
+    from app.main import app
+    c = TestClient(app, raise_server_exceptions=True)
+    data = c.get("/api/search?q=glasshouse+live").json()
+    assert [t["track_id"] for t in data["tracks"]] == ["live", "studio"]
+    assert data["albums"] == [] and data["artists"] == []
+    assert "glasshouse" in [call.args[1] for call in plex.search.await_args_list]
+
+
+def test_search_qualifier_bare_lookup_follows_pattern_rule_variants(mock_deps):
+    """The bare-title lookup expands through the admin's pattern rules, as the
+    full-text search does, so "belle and" originals spelled with "&" return."""
+    _, plex = mock_deps
+    original = _ranked_track("orig", "Rock & Roll", "Flint", "F", pop=100)
+
+    async def fake_search(lib_key, query):
+        if query == "rock & roll":
+            return SearchResults(tracks=[original], albums=[], artists=[])
+        return SearchResults(tracks=[], albums=[], artists=[])
+
+    plex.search = AsyncMock(side_effect=fake_search)
+    with patch("app.database.get_pattern_rules", AsyncMock(return_value=_AMP_RULE)):
+        from app.main import app
+        c = TestClient(app, raise_server_exceptions=True)
+        data = c.get("/api/search?q=rock+and+roll+live").json()
+    assert [t["track_id"] for t in data["tracks"]] == ["orig"]
+
+
+def test_search_without_a_qualifier_makes_no_extra_lookup(mock_deps):
+    _, plex = mock_deps
+    from app.main import app
+    c = TestClient(app, raise_server_exceptions=True)
+    c.get("/api/search?q=glasshouse")
+    assert [call.args[1] for call in plex.search.await_args_list] == ["glasshouse"]
 
 
 def test_search_credit_act_apostrophe_rule_match(mock_deps):

@@ -130,6 +130,74 @@ async def test_search_matches_across_entities(db):
     assert await views.search("   ") == {"tracks": [], "albums": [], "artists": [], "genres": []}
 
 
+def _trk_row(identity, title, artist, album, album_identity, **kw):
+    return {"identity": identity, "title": title, "title_base": title.lower(),
+            "artist": artist, "artist_base_key": artist.lower(), "album": album,
+            "album_identity": album_identity, "duration_ms": 200000,
+            "disc_number": 1, "track_number": 1, "year": kw.get("year")}
+
+
+async def test_search_ranks_tracks_by_tier_then_original_copy(db):
+    """Catalog search orders exact titles first, then titles starting with the
+    query, then a word match, then artist-only matches; each act's original
+    copy leads its other copies."""
+    await store.replace_catalog(
+        artists=[],
+        albums=[
+            {"identity": "al-lp", "title": "The Long Descent", "title_base": "the long descent",
+             "artist": "Vantablack Choir", "artist_base_key": "vantablack choir",
+             "year": 1994, "track_count": 14},
+            {"identity": "al-live", "title": "Live at the Foundry",
+             "title_base": "live at the foundry", "artist": "Vantablack Choir",
+             "artist_base_key": "vantablack choir", "year": 2002, "track_count": 16},
+        ],
+        tracks=[
+            _trk_row("kids", "Morning", "Glasshouse Kids", "Wake", "al-x"),
+            _trk_row("steps", "Glasshouse Steps", "Delta Rows", "Rows", "al-y"),
+            _trk_row("vc-live", "Glasshouse", "Vantablack Choir", "Live at the Foundry",
+                     "al-live", year=2002),
+            _trk_row("under", "Under the Glasshouse", "Ivy Gate", "Gate", "al-z"),
+            _trk_row("vc-lp", "Glasshouse", "Vantablack Choir", "The Long Descent",
+                     "al-lp", year=1994),
+            _trk_row("amber", "Glasshouse", "Amber Coast", "Tidewater", "al-w"),
+        ],
+        holds=[],
+    )
+    res = await views.search("glasshouse")
+    assert [t.id for t in res["tracks"]] == ["amber", "vc-lp", "vc-live", "steps", "under", "kids"]
+
+
+async def test_search_orders_exact_matches_by_stored_popularity(db):
+    rows = [_trk_row("quiet", "Lantern", "Aster Field", "A", "al-a"),
+            _trk_row("loud", "Lantern", "Zinnia Road", "Z", "al-z")]
+    rows[1]["popularity"] = 5000
+    rows[0]["popularity"] = 12
+    await store.replace_catalog(artists=[], albums=[], tracks=rows, holds=[])
+    res = await views.search("lantern")
+    assert [t.id for t in res["tracks"]] == ["loud", "quiet"]
+
+
+async def test_search_qualifier_finds_the_originals_and_ranks_versions_first(db):
+    await store.replace_catalog(
+        artists=[],
+        albums=[{"identity": "al-live", "title": "Live at the Foundry",
+                 "title_base": "live at the foundry", "artist": "Copper Lane",
+                 "artist_base_key": "copper lane", "year": 2002, "track_count": 12},
+                {"identity": "al-x", "title": "Glasshouse Live", "title_base": "glasshouse live",
+                 "artist": "Odd Act", "artist_base_key": "odd act", "year": 2001,
+                 "track_count": 9}],
+        tracks=[
+            _trk_row("studio", "Glasshouse", "Amber Coast", "Tidewater", "al-w"),
+            _trk_row("live", "Glasshouse", "Copper Lane", "Live at the Foundry", "al-live"),
+        ],
+        holds=[],
+    )
+    res = await views.search("glasshouse live")
+    assert [t.id for t in res["tracks"]] == ["live", "studio"]
+    # Albums still match the full text only.
+    assert [a.id for a in res["albums"]] == ["al-x"]
+
+
 # ── routing gate ─────────────────────────────────────────────────────────────
 
 class _FakeSource:
@@ -561,3 +629,24 @@ async def test_albums_statement_count_does_not_grow_with_album_count(
     by_id = {a.id: a for a in albs}
     assert [s["album_id"] for s in by_id["two"].sources] == ["m1:two", "jelly:two"]
     assert by_id["none"].sources is None
+
+
+async def test_search_live_typed_catalog_album_matches_a_live_search(db):
+    """The catalog path hands the ranker each album's stored release type."""
+    await store.replace_catalog(
+        artists=[],
+        albums=[{"identity": "al-enc", "title": "All That Remained",
+                 "title_base": "all that remained", "artist": "Marigold",
+                 "artist_base_key": "marigold", "year": 2004, "track_count": 14,
+                 "subtype": "live"},
+                {"identity": "al-lp", "title": "Night Garden", "title_base": "night garden",
+                 "artist": "Marigold", "artist_base_key": "marigold", "year": 2001,
+                 "track_count": 10, "subtype": "album"}],
+        tracks=[
+            _trk_row("studio", "Lantern", "Marigold", "Night Garden", "al-lp"),
+            _trk_row("encore", "Lantern", "Marigold", "All That Remained", "al-enc"),
+        ],
+        holds=[],
+    )
+    res = await views.search("lantern live")
+    assert [t.id for t in res["tracks"]] == ["encore", "studio"]

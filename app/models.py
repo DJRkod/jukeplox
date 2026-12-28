@@ -99,6 +99,12 @@ class Track:
     # Snapshotting at enqueue makes the live queue rescan-immune AND gives
     # fallback its alternates without a live catalog lookup.
     holds: list[dict] = field(default_factory=list)
+    # Search ranking inputs, never serialized into API rows or the queue:
+    # Plex's Last.fm-derived play count for the song (ratingCount) and the
+    # hub-search relevance score of this result. None when the source has no
+    # such value.
+    popularity: int | None = None
+    search_score: float | None = None
 
 
 @dataclass

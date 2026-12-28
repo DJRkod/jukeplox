@@ -19,7 +19,7 @@ even if the extremes are >2 s apart — acceptable given the tight coarse bucket
 
 from __future__ import annotations
 
-from app.album_fold import normalized_subtype, resolved_track_counts
+from app.album_fold import normalized_subtype, resolve_releases
 
 DURATION_TOL_MS = 2000  # ±2 s: same-title/disc/track tracks within this are one recording
 
@@ -163,21 +163,24 @@ def group_albums(items: list[dict]) -> list[list[dict]]:
     an inferred count must not reach a stored catalog row where a later read
     could not tell it from one a source actually reported.
     """
-    effective = resolved_track_counts(
+    subtypes, counts = resolve_releases(
         items,
         identity=lambda it: (it.get("artist_base_key"), it.get("title_base")),
         subtype=lambda it: it.get("subtype"),
         count=lambda it: it.get("track_count"),
     )
-    eff = {id(it): e for it, e in zip(items, effective)}
+    eff = {id(it): (s, n) for it, s, n in zip(items, subtypes, counts)}
     return group(
         items, album_coarse,
-        lambda a, b: album_same_counts(a, b, eff.get(id(a)), eff.get(id(b))),
+        lambda a, b: album_same_counts(a, b, eff[id(a)][1], eff[id(b)][1],
+                                       eff[id(a)][0], eff[id(b)][0]),
     )
 
 
-def album_same_counts(a: dict, b: dict, ta: int | None, tb: int | None) -> bool:
-    """:func:`album_same` with the two counts supplied explicitly.
+def album_same_counts(a: dict, b: dict, ta: int | None, tb: int | None,
+                      sa: str | None = None, sb: str | None = None) -> bool:
+    """:func:`album_same` with the two counts, and optionally the two release
+    types, supplied explicitly (resolved by ``app/album_fold.py``).
 
     Exists so a caller can substitute RESOLVED counts (``app/album_fold.py``)
     for the grouping decision without writing them into the items. A resolved
@@ -189,7 +192,8 @@ def album_same_counts(a: dict, b: dict, ta: int | None, tb: int | None) -> bool:
     known count in this whole identity", but a pass over the item list can,
     before ``group()`` is ever called.
     """
-    if normalized_subtype(a.get("subtype")) != normalized_subtype(b.get("subtype")):
+    if ((sa or normalized_subtype(a.get("subtype")))
+            != (sb or normalized_subtype(b.get("subtype")))):
         return False
     if ta is None and tb is None:
         return True
@@ -212,9 +216,8 @@ def album_same(a: dict, b: dict) -> bool:
     Single/EP and an Album sharing a title with an UNKNOWN count on DIFFERENT
     sources are distinct releases the same-source guard can't separate — without
     it they fold and the single vanishes (ce-debug 2026-08-10, Van She "Idea of
-    Happiness"). ``None`` subtype normalizes to ``'album'`` (matching
-    ``guest._group_albums`` and the frontend) so an inconsistent tag on one source
-    never splits one genuine release."""
+    Happiness"). ``None`` subtype normalizes to ``'album'`` here; the grouping
+    entry point :func:`group_albums` passes resolved types instead."""
     return album_same_counts(a, b, a.get("track_count"), b.get("track_count"))
 
 

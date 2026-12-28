@@ -70,6 +70,8 @@ async def test_enrichment_defaults_degrade_to_empty():
     # A source that reports its own album track_count (Jellyfin, local) needs no
     # derivation, so the default is an empty map (ce-debug 2026-08-10).
     assert await s.get_album_track_counts("min1:L") == {}
+    # Only Plex reports album release types; every other source's albums are plain.
+    assert await s.get_album_release_types("min1:L") is None
     empty = await s.search_titles("min1:L", "q")
     assert empty.tracks == [] and empty.albums == [] and empty.artists == []
 
